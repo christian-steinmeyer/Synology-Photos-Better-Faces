@@ -1,6 +1,6 @@
 [project]
 name = "synopticon"
-version = "0.24.0"
+version = "0.27.0"
 description = "A rich toolkit to run alongside Synology Photos: enhance face recognition, remove duplicate photos and much more."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }
@@ -21,6 +21,8 @@ dependencies = [
     "hdbscan>=0.8.33",
     "jinja2>=3.1",
     "tqdm>=4.70.0",
+    # zoneinfo reads the OS's IANA database, which Windows doesn't ship.
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -33,7 +35,7 @@ cpu = ["onnxruntime>=1.28.0"]
 # the CUDA 12 line (<1.27): 1.27 switched to CUDA 13, whose nvidia-*-cu13 wheels
 # are still pre-releases uv won't resolve by default. create_session() calls
 # preload_dlls() so onnxruntime finds the wheel-provided libs.
-gpu = ["onnxruntime-gpu[cuda,cudnn]==1.31.1"]
+gpu = ["onnxruntime-gpu[cuda,cudnn]==1.32.0"]
 # Restoration is isolated behind pins: basicsr imports
 # torchvision.transforms.functional_tensor, removed in torchvision >= 0.17.
 restore = [

@@ -84,6 +84,7 @@ seed = 42
 [crossref]
 majority = 0.60                     # vote fraction to map a cluster to a person
 min_labeled = 3
+min_cohesion = 0.38                 # a group looser than this is nobody, whatever its tags say
 assign_sim = 0.55                   # below this an assign becomes a low-confidence flag
 new_person_min_faces = 5            # a brand-new person needs at least this many faces...
 new_person_min_photos = 8           # ...spread over at least this many distinct photos
@@ -91,3 +92,8 @@ nearest_person_sim = 0.55           # stranded face -> closest known person; 1.0
 nearest_person_margin = 0.08        # ...only when clearly ahead of the runner-up person
 # Suggestion kinds Group faces queues for review; drop any you are not interested in.
 proposal_kinds = ["assign", "low_confidence", "reassign", "merge", "merge_named", "new_person"]
+
+# [mcp]
+# enabled = false                   # let an AI agent connect at /mcp (needs a token minted under
+#                                   # Settings -> Access, and a restart). Typed-phrase operations
+#                                   # are never available to an agent.

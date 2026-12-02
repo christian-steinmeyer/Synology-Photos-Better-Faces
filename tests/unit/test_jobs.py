@@ -451,6 +451,7 @@ def test_safe_commands_need_no_consent():
         "sync", "--space", "personal", "--hash",
     ]
     assert resolve_argv("extract", {"limit": 5}) == ["extract", "--limit", "5"]
+    assert resolve_argv("extract", {"retry_skipped": True}) == ["extract", "--retry-skipped"]
     assert resolve_argv("regen-crops", {"only_missing": False}) == ["regen-crops", "--all"]
     assert resolve_argv("models-download", {"only": ["scrfd", "arcface"]}) == [
         "models", "download", "--only", "scrfd", "arcface",
@@ -679,3 +680,14 @@ def test_thread_cap_zero_leaves_the_environment_alone(manager_factory, monkeypat
 
     assert res["omp"] is None
     assert res["blas"] is None
+
+
+def test_pid_alive_tells_a_live_child_from_a_dead_one():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert JobManager._pid_alive(child.pid) is True
+        assert child.poll() is None  # the probe must not have touched it
+    finally:
+        child.kill()
+        child.wait()
+    assert JobManager._pid_alive(child.pid) is False

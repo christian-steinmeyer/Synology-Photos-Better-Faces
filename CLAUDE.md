@@ -31,6 +31,9 @@ This file carries the **rules**. `docs/adr/` carries the **decisions behind them
 | `19_nearest-person-attribution.md` | `crossref._nearest_person`, `known_persons`, anything treating Synology's unlisted persons as labels |
 | `20_unlisted-persons-and-wrong-tags.md` | cluster mapping's vote, `ClusterInfo.listed_total`, the nearest-person reassign branch, splitting large clusters |
 | `21_lifetime-run-ledger.md` | `command_runs`, `runlog.py`, `cli.py::_main`, a command's `emitter.result(stats=…)` shape, the Stats page (`web/stats_page.py`) |
+| `22_unreadable-photo-ledger.md` | `extract_skips`, `runner.UNREADABLE_REASONS`, `_fetch_work`, `extract --retry-skipped` |
+| `23_mcp-server.md` | `web/mcp/`, `web/auth/mcp_tokens.py`, the `[mcp]` config section, the `/mcp` branch in `_AuthMiddleware`, adding an agent tool or scope |
+| `24_cluster-cohesion-floor.md` | cluster mapping's cohesion check, `ClusterInfo.cohesion`, `clusters.cohesion`, `[crossref] min_cohesion` |
 
 Also read: `docs/GLOSSARY.md` before naming a new domain concept (it explains the ML vocabulary for engineers new to face recognition); `docs/agents/issue-tracker.md` before filing or picking up an issue or spec; `docs/agents/triage-labels.md` before setting a `Status:`; `docs/agents/domain.md` before writing a `CONTEXT.md` or a new ADR.
 
@@ -65,6 +68,8 @@ syno/ + sync/  ->  pipeline/   ->  cluster/      ->  review/       ->  syno/writ
 
 **Crossref never targets a person Synology doesn't list.** Synology keeps thousands of unlisted one- and two-face persons whose faces still tag ours: they vote in merges (the bulk route out of them) but never in cluster mapping, and are never an assign or reassign target. A face Synology already holds is moved with a `reassign` (`separate`), never re-added with an assign (`add_face`). (ADR 19, ADR 20)
 
+**A cluster maps to a person only if it is plausibly one person.** Agreement among its tagged faces (`majority`, `min_labeled`) is not enough: it must also clear `[crossref] min_cohesion`, or a catch-all cluster of junk detections gets named after the handful of tagged faces inside it and proposes thousands of faces for them. The measured value is stored as `clusters.cohesion` (migration `0015_cluster_cohesion.sql`). Never fix a bad mapping by excluding the person. (ADR 24)
+
 **Leaf modules stay dependency-free** so anything may import them: `cpu.py`, `progress.py`, `cron.py`, `links.py`, `pipeline/version.py`. Deep links are built in exactly one place — `links.py`. (ADR 01)
 
 ### Database layer (`db/`)
@@ -78,6 +83,7 @@ SQLite (`data/synopticon.db`) is the default and needs no configuration; Postgre
 - **A row iterates values, not keys** — it is deliberately not a `Mapping`, because `lookups.fingerprint` depends on `tuple(row)`.
 - **Every caller must `close()`** — under PostgreSQL that is what returns the connection to the pool.
 - **`command_runs`** (migration `0012_command_runs.sql`) is the lifetime run ledger: `cli.py::_main` writes one row per command invocation (CLI, GUI and scheduled alike) with its result payload. It is never pruned and `reset` leaves it alone, like `audit_log`. Recording must never change a command's behaviour or exit code. (ADR 21)
+- **`web_mcp_tokens`** (migration `0014_mcp_tokens.sql`) holds MCP tokens: hashed like `web_api_keys`, but a separate table so each credential only works on its own surface — an MCP token is unknown to `/api/*`, and an API key or cookie is refused on `/mcp`. Never merge the two. (ADR 23)
 - `store.connect(settings)` is the normal call; `store.describe(settings)` names the database for a human without leaking credentials.
 - **`web_totp`, `web_recovery_codes`, `web_login_challenges` and `web_auth_log`** (migration `0010_web_security.sql`) hold two-step sign-in, its backup codes, an in-progress second sign-in step, and the sign-in log, respectively. `web_totp.secret` is the one plaintext bearer credential in the schema — see `db/snapshot.py::SNAPSHOT_EXCLUDE` before adding anything else that shouldn't leave the box in a backup. `web_users.session_pin_mode` and `web_sessions.pin_mode`/`pin_hash` (same migration) are session pinning's setting and its per-session enforcement datum — the two are denormalised on purpose, and `synopticon session-pin` has to clear both. (ADR 17)
 
@@ -97,6 +103,7 @@ SQLite (`data/synopticon.db`) is the default and needs no configuration; Postgre
 - Clustering always uses `variant='orig'`; restored-face embeddings are advisory.
 - **A crop is two artifacts: the images and the `faces` row pointing at them.** Only the row is read downstream — the review UI maps `crop_path` to a URL and never stats the disk — so a skip check that asks only the filesystem leaves crop-less faces unrepairable. `regen_crops` treats a NULL column as work and repairs it with a bare UPDATE, no fetch. (ADR 15)
 - **A skipped photo must say why**: classify through `runner.skip_reason(exc, filename)` so the reason is plain language and lands in the run-level tally.
+- **Only a failure the file itself causes is remembered.** A reason in `runner.UNREADABLE_REASONS` writes an `extract_skips` row (migration `0013_extract_skips.sql`) that keeps the photo out of later runs until its `cache_key` or `pipeline_version` changes, or `extract --retry-skipped`. Never add a reason a retry could fix — the NAS, the disk, memory, a missing plugin, an unexpected error — or the photo is lost to detection silently. (ADR 22)
 - Pin model weights by sha256 to versioned release URLs, never `releases/latest`. Weights are never committed. (ADR 03)
 
 ### Content hashes and dedupe
@@ -140,6 +147,7 @@ Everything before `apply` is read-only toward the NAS. `apply` is dry-run by def
 - **The GUI must never pass `-Y` or use `apply-all`** — `_FORBIDDEN_TOKENS` enforces it. Commands are never raw argv: `JOB_SPECS` whitelists params, and `validate_consent` is the sole place apply flags are appended.
 - **`eval`, `reset-password`, `db-migrate`, `disable-2fa`, `web-access` and `session-pin` stay CLI-only** — never give any of them a `JOB_SPECS` entry. Only `web-access` needs a restart to take effect; the others act on the database directly. (ADR 11, ADR 17)
 - Schedules replay a stored submission with `confirm_phrase` always `None`, so every typed-phrase job is unschedulable by construction.
+- **The MCP endpoint (`/mcp`, off by default via `[mcp] enabled`) reaches the NAS only through `run_job`**, which resolves the argv with `confirm_phrase=None` and derives the required scopes from the *resolved* argv (`--apply` → `apply`, `--apply-reassigns` → `apply:reassign`, `--apply-merges` → `apply:merge`). No scope reaches a typed-phrase gate, and `update_config` can never write `[security]`, `[mcp]`, `[nas]`, `[storage]` or `[database]`. A new agent tool that writes to the NAS any other way bypasses the consent model — don't add one. (ADR 23)
 - QuickMerger is the one GUI surface that writes outside `apply`; it refuses a named↔named merge with 409. (ADR 05)
 - The review UI's Hide / Merge into / Reassign actions rewrite `review_queue` and never call the NAS, which is why they carry no consent gate. Keep it that way. (ADR 14) Inspect's per-face **Tag as… / Reassign…** is the same trade — but **the server picks the kind, never the client**: `queries.assign_face` writes `reassign` (and its stricter flag) when `photo_syno_match` finds a Synology box already named on that face, and plain `assign` otherwise. Taking a kind from the request body would be a way to write a reassign under `--apply`. (ADR 16)
 
@@ -173,7 +181,8 @@ Other things that are easy to regress:
 - **Inspect's image route is the web process's only photo fetch** — a NAS thumbnail proxy that reuses QuickMerger's `NasSession`, so it is registered after it. Box geometry is reconciled server-side by `inspect_routes.resolve_frame`: our detections are pixels in the EXIF-corrected frame, Synology's are 0..1 of its upright one. **`photos.width`/`height` are never swapped on `orientation`** — Synology reports the frame it displays, that swap measured wrong on ~90% of rotated photos, and `crossref`/`_face_targets` have always read them unswapped. `resolve_frame` scores every (frame, quarter-turn) pair against Synology's boxes, requiring a clear margin over the seed so a centred face's half-turn symmetry cannot flip a good frame. The turn is reported as `display.rotation` and applied by the SPA to **our** boxes only, never by turning the photo. The stage is a pan/zoom viewport (`usePanZoom`): **only the photo is transformed** — boxes are placed over it in viewport coordinates (`x * scale` percent plus the pan offset), because a scaled overlay both rasterizes soft and re-creates the label overlap the zoom exists to fix. (ADR 16)
 - **The Stats page's library half is O(library)**: `web/stats_page.py` caches it behind a fingerprint, so a new figure read from a table the fingerprint doesn't cover needs that table added to it. Lifetime figures summed from `command_runs.stats_json` ignore keys they don't recognise — renaming a command's result key silently drops it from the totals. (ADR 21)
 - **A photo link inside the SPA goes to Inspect (`inspect_url`, the raw photo id); `item_url` is for links that leave the app** — the standalone report, job logs, CLI output — and targets the similar-group top pick. Both are built in `links.py`.
-- **`quickmerger.py`, `schedule_routes.py`, `backup_routes.py`, `inspect_routes.py` and `stats_routes.py` must not carry `from __future__ import annotations`** — FastAPI would degrade their `Request` params to required query fields (422 on every call).
+- **`/mcp` is dispatched inside `_AuthMiddleware`, right after the network allowlist and before any cookie handling** — not through the router — so bare `/mcp` and `/mcp/` both reach it and it never 302s or meets the `/api` CSRF gate. MCP tool handlers are sync and run in the threadpool; `get_environment`/`check_nas` shell out to `hwinfo`/`check` because `diagnostics.py` loads onnxruntime. (ADR 23)
+- **`quickmerger.py`, `schedule_routes.py`, `backup_routes.py`, `inspect_routes.py`, `stats_routes.py` and `mcp/routes.py` must not carry `from __future__ import annotations`** — FastAPI would degrade their `Request` params to required query fields (422 on every call).
 - Any new per-request map derived from the whole library needs a fingerprint-keyed cache, not a recomputation.
 - Any new poller must be `setTimeout`-chained with an in-flight guard, error backoff and `visibilitychange` gating. Subscribe to the existing `stores/jobs.ts` poller rather than adding a timer.
 - Every view that runs a job mounts the shared `JobPanel`. Don't build a second one. Same for
@@ -205,4 +214,5 @@ Other things that are easy to regress:
 
 ## Tasks
 
-- **Version bump:** adjust the version in `./pyproject.toml` and `./frontend/package.json` per the given strategy (major/minor/patch), then run `uv sync` and `cd frontend && npm install` to sync the lockfiles.
+- **Version bump:** adjust the version in `./pyproject.toml` and `./frontend/package.json` per the given strategy (major/minor/patch), then run `uv sync` and `cd frontend && npm install` to sync the lockfiles. Also update CHANGELOG.md following the conventions in that file.
+

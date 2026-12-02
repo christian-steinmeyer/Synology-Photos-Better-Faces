@@ -1,7 +1,7 @@
 {
   "name": "synopticon-frontend",
   "private": true,
-  "version": "0.24.0",
+  "version": "0.27.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,13 +10,13 @@
   },
   "dependencies": {
     "uqr": "0.1.3",
-    "vue": "3.5.45",
-    "vue-router": "5.4.0"
+    "vue": "3.5.46",
+    "vue-router": "5.5.3"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "6.0.10",
+    "@vitejs/plugin-vue": "6.0.11",
     "typescript": "5.7.3",
-    "vite": "8.3.6",
+    "vite": "8.4.0",
     "vue-tsc": "3.3.14"
   }
 }
