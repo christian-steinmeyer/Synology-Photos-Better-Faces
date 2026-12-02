@@ -85,8 +85,19 @@ def load_accounts(path: Path | None = None) -> list[dict[str, Any]]:
     return result
 
 
-def account_environment(account: dict[str, Any], *, data_root: Path) -> dict[str, str]:
-    env = dict(os.environ)
+def _without_roster_secrets(accounts: list[dict[str, Any]]) -> dict[str, str]:
+    # A denylist, not an allowlist: proxy, CA, timezone and threading variables must survive.
+    secrets = {"SPBF_ACCOUNTS_JSON", "SYNOPTICON_NAS__PASSWORD", "SYNOPTICON_NAS__OTP_CODE"}
+    for account in accounts:
+        secrets.add(account["password_env"])
+        if account.get("otp_env"):
+            secrets.add(account["otp_env"])
+    return {k: v for k, v in os.environ.items() if k not in secrets}
+
+
+def account_environment(account: dict[str, Any], accounts: list[dict[str, Any]], *,
+                        data_root: Path) -> dict[str, str]:
+    env = _without_roster_secrets(accounts)
     home = data_root / account["id"]
     home.mkdir(parents=True, exist_ok=True)
     env.update({
@@ -98,7 +109,6 @@ def account_environment(account: dict[str, Any], *, data_root: Path) -> dict[str
         "SYNOPTICON_NAS__URL": os.environ.get("SYNOLOGY_URL", ""),
         "SYNOPTICON_NAS__VERIFY_TLS": os.environ.get("SYNOLOGY_VERIFY_TLS", "true"),
     })
-    env.pop("SYNOPTICON_NAS__OTP_CODE", None)
     if account.get("otp_env") and os.environ.get(account["otp_env"]):
         env["SYNOPTICON_NAS__OTP_CODE"] = os.environ[account["otp_env"]]
     for sp in VALID_SPACES:
@@ -122,7 +132,7 @@ def run_pipeline(accounts: list[dict[str, Any]], *, data_root: Path, extract_lim
             ["cluster"],
         ]
         try:
-            env = account_environment(account, data_root=data_root)
+            env = account_environment(account, accounts, data_root=data_root)
             for command in commands:
                 LOG.info("account=%s command=%s started", account["id"], command[0])
                 subprocess.run([sys.executable, "-m", "synopticon", *command],
@@ -163,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command in ("check", "evaluate", "preview"):
         for account in accounts:
-            env = account_environment(account, data_root=data_root)
+            env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":
                 subprocess.run([sys.executable, "-m", "synopticon", "check"],
                                env=env, check=True)
@@ -189,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get("SPBF_DOWNLOAD_MODELS", "true").lower() not in ("true", "1"):
             raise RuntimeError("Core model weights missing; enable SPBF_DOWNLOAD_MODELS")
         LOG.info("Downloading pinned core recognition models to %s", model_dir)
-        env = dict(os.environ, SYNOPTICON_STORAGE__MODELS_DIR=str(model_dir))
+        env = dict(_without_roster_secrets(accounts), SYNOPTICON_STORAGE__MODELS_DIR=str(model_dir))
         subprocess.run([sys.executable, "-m", "synopticon", "models", "download",
                         "--only", "scrfd_10g_bnkps", "--only", "glintr100"],
                        env=env, check=True)
