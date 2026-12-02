@@ -6,11 +6,13 @@ the-browser but undocumented Synology Photos HTTP APIs, never Synology's DB.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import time
 from typing import Iterable
 
@@ -22,6 +24,10 @@ from synopticon.syno.client import QuotedString, SynoClient
 LOG = logging.getLogger("spbf.native")
 ASSIGN_KINDS = frozenset({"assign", "low_confidence"})
 REVIEW_KINDS = frozenset({"new_person", "assign", "low_confidence"})
+SWITCHES = {"write": "SPBF_WRITE_ENABLED", "native_review": "SPBF_NATIVE_REVIEW_ENABLED",
+            "auto_assign": "SPBF_AUTO_ASSIGN_ENABLED", "calibrated": "SPBF_CALIBRATION_APPROVED"}
+MODE_SWITCHES = {"auto_assign": ("write", "auto_assign", "calibrated"),
+                 "unnamed_group": ("write", "native_review")}
 
 
 @dataclass(frozen=True)
@@ -35,17 +41,14 @@ class Policy:
     max_faces_per_group: int = 200
 
     @classmethod
-    def from_env(cls) -> "Policy":
+    def from_env(cls, *, require_calibration: bool = True) -> "Policy":
         def flag(name: str) -> bool:
             value = os.getenv(name, "false").strip().lower()
             if value not in ("true", "false", "1", "0"):
                 raise ValueError(f"{name} must be true or false")
             return value in ("true", "1")
         result = cls(
-            write=flag("SPBF_WRITE_ENABLED"),
-            native_review=flag("SPBF_NATIVE_REVIEW_ENABLED"),
-            auto_assign=flag("SPBF_AUTO_ASSIGN_ENABLED"),
-            calibrated=flag("SPBF_CALIBRATION_APPROVED"),
+            **{attr: flag(name) for attr, name in SWITCHES.items()},
             min_similarity=float(os.getenv("SPBF_MIN_SIMILARITY", "0.90")),
             max_writes=int(os.getenv("SPBF_MAX_WRITES", "20")),
             max_faces_per_group=int(os.getenv("SPBF_MAX_GROUP_FACES", "200")),
@@ -54,7 +57,7 @@ class Policy:
             raise ValueError("SPBF_MIN_SIMILARITY must lie in [0, 1]")
         if result.max_writes < 1 or result.max_faces_per_group < 1:
             raise ValueError("Write limits must be positive")
-        if result.auto_assign and not result.calibrated:
+        if require_calibration and result.auto_assign and not result.calibrated:
             raise ValueError("Auto assignment requires explicit calibration approval")
         return result
 
@@ -337,10 +340,23 @@ def _direct_assign(conn, client, review_id, local_id, space, photo_id, bbox, per
     _note(conn, review_id, local_id, space, photo_id, result.face_id, person_id, "complete")
 
 
-def _eligible_assign(row, policy: Policy) -> bool:
+def _similar_enough(row, policy: Policy) -> bool:
     # A mean embedding similarity is NOT a probability or a calibration.
-    return (row["kind"] in ASSIGN_KINDS and policy.auto_assign and policy.calibrated
-            and row["confidence"] is not None and float(row["confidence"]) >= policy.min_similarity)
+    return (row["kind"] in ASSIGN_KINDS and row["confidence"] is not None
+            and float(row["confidence"]) >= policy.min_similarity)
+
+
+def _mode(row, policy: Policy) -> str | None:
+    if policy.auto_assign and policy.calibrated and _similar_enough(row, policy):
+        return "auto_assign"
+    return "unnamed_group" if policy.native_review else None
+
+
+def _predicted_person(payload: dict) -> int:
+    person_id = int(payload["person_id"])
+    if person_id <= 0:
+        raise ValueError("Invalid predicted person_id")
+    return person_id
 
 
 def _set_status(conn, row_id: int, status: str) -> None:
@@ -386,10 +402,15 @@ def _clear_failure(conn, review_id, space):
     conn.commit()
 
 
-def process(conn, client, space: str, policy: Policy, *, preview: bool = False) -> dict:
-    """Process pending proposals independently by space; defer failing rows."""
-    _journal(conn)
-    rows = conn.execute("""
+def _backing_off(conn, review_id: int, space: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM spbf_native_retry WHERE review_id=? AND space=? AND retry_at>?",
+        (review_id, space, int(time.time())),
+    ).fetchone() is not None
+
+
+def _queued(conn, space: str):
+    return conn.execute("""
         SELECT q.* FROM review_queue q
         LEFT JOIN spbf_native_retry r ON r.review_id=q.item_id AND r.space=?
         WHERE q.status='pending' AND q.kind IN ('assign','low_confidence','new_person')
@@ -397,43 +418,51 @@ def process(conn, client, space: str, policy: Policy, *, preview: bool = False) 
                  COALESCE(r.retry_at, 0),
                  CASE q.kind WHEN 'new_person' THEN 0 ELSE 1 END, q.item_id
     """, (space,)).fetchall()
+
+
+def _proposal_faces(conn, row, space: str):
+    """Payload, surviving faces and those in space; None for another space's proposal."""
+    payload = json.loads(row["payload_json"])
+    if row["kind"] != "new_person" and payload.get("space") != space:
+        return None
+    all_faces = _source_faces(conn, payload, row["kind"], row["run_id"])
+    return payload, all_faces, [f for f in all_faces if f[1] == space]
+
+
+def process(conn, client, space: str, policy: Policy) -> dict:
+    """Process pending proposals independently by space; defer failing rows."""
+    _journal(conn)
+    rows = _queued(conn, space)
     stats = {"proposals": len(rows), "assigned": 0, "unknown_groups": 0,
              "skipped": 0, "failed": 0, "deferred": 0, "face_writes": 0}
-    can_write = policy.write and not preview
     if not (policy.native_review or policy.auto_assign):
         return stats
     staging_id = None
     for row in rows:
         row_id = int(row["item_id"])
-        automatic = _eligible_assign(row, policy)
-        if not automatic and not policy.native_review:
+        mode = _mode(row, policy)
+        if mode is None:
             stats["skipped"] += 1
             continue
+        automatic = mode == "auto_assign"
         try:
-            payload = json.loads(row["payload_json"])
-            if row["kind"] != "new_person" and payload.get("space") != space:
+            found = _proposal_faces(conn, row, space)
+            if found is None:
                 continue
-            all_faces = _source_faces(conn, payload, row["kind"], row["run_id"])
-            faces = [f for f in all_faces if f[1] == space]
+            payload, all_faces, faces = found
             if not faces:
                 stats["skipped"] += 1
                 continue
             pending = _pending_faces(conn, row_id, faces)
-            if preview or not can_write:
+            if not policy.write:
                 LOG.info("DRY RUN space=%s item=%s mode=%s faces=%s confidence=%s",
                          space, row_id, "assign" if automatic else "unknown", len(pending), row["confidence"])
                 stats["skipped"] += 1
                 continue
-            retry = conn.execute(
-                "SELECT retry_at FROM spbf_native_retry WHERE review_id=? AND space=?",
-                (row_id, space),
-            ).fetchone()
-            if pending and retry and retry["retry_at"] > int(time.time()):
+            if pending and _backing_off(conn, row_id, space):
                 stats["deferred"] += 1
                 continue
-            person_id = int(payload["person_id"]) if automatic else None
-            if automatic and person_id <= 0:
-                raise ValueError("Invalid predicted person_id")
+            person_id = _predicted_person(payload) if automatic else None
             group_id = _group_person(conn, row_id, space)
             # Staging only seeds a space's group; an established one never needs it.
             if pending and not automatic and group_id is None and staging_id is None:
@@ -460,7 +489,7 @@ def process(conn, client, space: str, policy: Policy, *, preview: bool = False) 
         except Exception as exc:
             stats["failed"] += 1
             LOG.exception("Could not apply proposal review_id=%s space=%s", row_id, space)
-            if can_write:
+            if policy.write:
                 _record_failure(conn, row_id, space, exc)
             # A bounded circuit breaker remains useful for NAS-wide outages,
             # but deferred rows no longer monopolize subsequent invocations.
@@ -469,20 +498,98 @@ def process(conn, client, space: str, policy: Policy, *, preview: bool = False) 
     return stats
 
 
-def run_account(settings, space: str, policy: Policy, *, preview: bool = False):
-    conn = store.connect(settings)
-    try:
-        with SynoClient(settings, conn) as client:
-            return process(conn, client, space, policy, preview=preview)
-    finally:
-        conn.close()
+def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
+    """Each proposal's faces as `process` would treat them under policy with writes on,
+    if no write failed."""
+    plan: dict[int, list[dict]] = {}
+    writes = 0
+    for row in _queued(conn, space):
+        mode = _mode(row, policy)
+        if mode is None:
+            continue
+        row_id = int(row["item_id"])
+        entry = {"review_id": row_id, "kind": row["kind"], "space": space, "mode": mode,
+                 "confidence": row["confidence"],
+                 "auto_assign_eligible": _similar_enough(row, policy),
+                 "photo_id": None, "local_face_id": None, "target": None}
+        try:
+            found = _proposal_faces(conn, row, space)
+            if found is None:
+                continue
+            payload, all_faces, faces = found
+            if not faces:
+                if not all_faces:
+                    plan[row_id] = [{**entry, "outcome": "no_surviving_face"}]
+                continue
+            if mode == "auto_assign":
+                target = {"person_id": _predicted_person(payload)}
+            else:
+                group_id = _group_person(conn, row_id, space)
+                target = {"group_id": group_id} if group_id else {"new_group": True}
+            backoff = _backing_off(conn, row_id, space)
+            entries = []
+            for i, (face_id, _, photo_id, _) in enumerate(_pending_faces(conn, row_id, faces)):
+                if backoff:
+                    outcome = "retry_backoff"
+                elif i >= policy.max_faces_per_group:
+                    outcome = "group_limit"
+                elif writes >= policy.max_writes:
+                    outcome = "write_budget"
+                else:
+                    writes += 1
+                    outcome = "write"
+                entries.append({**entry, "photo_id": photo_id, "local_face_id": face_id,
+                                "target": target, "outcome": outcome})
+            plan[row_id] = entries
+        except Exception as exc:
+            plan[row_id] = [{**entry, "outcome": "error", "error": str(exc)}]
+    return plan
+
+
+def _summary(faces: list[dict]) -> dict:
+    modes: dict[str, dict] = {}
+    groups: dict[int, dict] = {}
+    for entry in faces:
+        mode = modes.setdefault(entry["mode"], {"blocked_by": entry["blocked_by"],
+                                                "outcomes": Counter()})
+        mode["outcomes"][entry["outcome"]] += 1
+        if entry["mode"] == "unnamed_group" and entry["target"]:
+            group = groups.setdefault(entry["review_id"], {
+                "review_id": entry["review_id"], "target": entry["target"], "outcomes": Counter()})
+            group["outcomes"][entry["outcome"]] += 1
+    return {"modes": modes, "groups": list(groups.values())}
+
+
+def preview(conn, space: str, policy: Policy) -> dict:
+    """Every face a run in space would write, from the local database alone.
+
+    A face the switches already allow gets the outcome a run would give it with
+    writes on; any other face, the outcome with every switch on.
+    """
+    _journal(conn)
+    allowed = _plan(conn, space, policy)
+    everything = _plan(conn, space, replace(policy, native_review=True,
+                                            auto_assign=True, calibrated=True))
+    faces = [{**entry, "blocked_by": [SWITCHES[s] for s in MODE_SWITCHES[entry["mode"]]
+                                      if not getattr(policy, s)]}
+             for review_id, entries in everything.items()
+             for entry in allowed.get(review_id, entries)]
+    return {"space": space,
+            "switches": {name: getattr(policy, attr) for attr, name in SWITCHES.items()},
+            "min_similarity": policy.min_similarity, "max_writes": policy.max_writes,
+            "max_group_faces": policy.max_faces_per_group,
+            "summary": _summary(faces), "faces": faces}
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def _report(conn, data_dir) -> None:
     """Export unresolved conflicts and weak detections; never delete anything."""
-    from pathlib import Path
-    root = Path(data_dir)
-    root.mkdir(parents=True, exist_ok=True)
     _journal(conn)
     output = []
     for row in conn.execute("""
@@ -516,10 +623,9 @@ def _report(conn, data_dir) -> None:
         output.append({"type": "possible_false_positive", "face_id": int(row["face_id"]),
                        "space": row["space"], "photo_id": int(row["photo_id"]),
                        "detector": row["detector"], "score": row["det_score"]})
-    tmp, final = root / "spbf-issues.json.tmp", root / "spbf-issues.json"
-    tmp.write_text(json.dumps(output, indent=2), encoding="utf-8")
-    tmp.replace(final)
-    LOG.info("Wrote %d inspection candidates to %s", len(output), final)
+    path = Path(data_dir) / "spbf-issues.json"
+    _write_json(path, output)
+    LOG.info("Wrote %d inspection candidates to %s", len(output), path)
 
 
 def main(argv=None) -> int:
@@ -538,13 +644,21 @@ def main(argv=None) -> int:
             return 0
         if args.space is None:
             parser.error("--space is required for run/preview")
+        if args.command == "preview":
+            result = preview(conn, args.space, Policy.from_env(require_calibration=False))
+            path = Path(settings.storage.data_dir) / f"spbf-preview-{args.space}.json"
+            _write_json(path, result)
+            for mode, summary in result["summary"]["modes"].items():
+                LOG.info("Preview space=%s mode=%s blocked_by=%s outcomes=%s", args.space, mode,
+                         ",".join(summary["blocked_by"]) or "none", dict(summary["outcomes"]))
+            LOG.info("Wrote %d preview entries to %s", len(result["faces"]), path)
+            return 0
         policy = Policy.from_env()
         if not (policy.native_review or policy.auto_assign):
             LOG.info("Native review and automatic assignment are disabled")
             return 0
         with SynoClient(settings, conn) as client:
-            stats = process(conn, client, args.space, policy,
-                            preview=args.command == "preview")
+            stats = process(conn, client, args.space, policy)
         print(json.dumps({"space": args.space, **stats}, sort_keys=True))
         return 1 if stats["failed"] else 0
     finally:
