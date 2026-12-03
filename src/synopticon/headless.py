@@ -15,6 +15,9 @@ LOG = logging.getLogger("spbf.headless")
 VALID_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 VALID_ENV = re.compile(r"^[A-Z][A-Z0-9_]*$")
 VALID_SPACES = frozenset({"personal", "shared"})
+# apply and apply-all would bypass SPBF_WRITE_ENABLED. recluster would queue proposals
+# that native review writes once it is on, whatever their run.
+EXEC_COMMANDS = ("check", "eval", "report")
 
 
 def _positive_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -162,11 +165,25 @@ def run_pipeline(accounts: list[dict[str, Any]], *, data_root: Path, extract_lim
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Headless multi-account Synopticon")
-    parser.add_argument("command", choices=["once", "daemon", "accounts", "check", "evaluate", "preview"])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
+        commands.add_parser(name)
+    exec_parser = commands.add_parser(
+        "exec", help="run one synopticon command that never writes to the NAS, as one account")
+    exec_parser.add_argument("account")
+    exec_parser.add_argument("child", metavar="command", choices=EXEC_COMMANDS)
+    exec_parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_root = Path(os.environ.get("SPBF_DATA_DIR", "/data")).resolve()
     accounts = load_accounts()
+    if args.command == "exec":
+        account = next((a for a in accounts if a["id"] == args.account), None)
+        if account is None:
+            exec_parser.error(f"unknown account {args.account!r}")
+        env = account_environment(account, accounts, data_root=data_root)
+        return subprocess.run([sys.executable, "-m", "synopticon", args.child, *args.args],
+                              env=env, check=False).returncode
     if args.command == "accounts":
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")

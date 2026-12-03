@@ -109,6 +109,55 @@ def test_model_download_receives_no_account_credentials(tmp_path, monkeypatch):
     assert env["HTTPS_PROXY"] == "http://proxy:3128"
 
 
+def _spawned(tmp_path, monkeypatch):
+    """Child processes ``main`` would start, each exiting with 3."""
+    from types import SimpleNamespace
+    from synopticon import headless
+    _two_accounts_with_codes(monkeypatch)
+    monkeypatch.setenv("SPBF_DATA_DIR", str(tmp_path))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs["env"]))
+        return SimpleNamespace(returncode=3)
+
+    monkeypatch.setattr(headless.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize("command", [
+    ["eval", "grid", '{"edge_threshold":[0.5,0.55]}'],
+    ["report", "--run-id", "4"],
+], ids=["eval", "report"])
+def test_exec_runs_the_command_as_the_named_account(command, tmp_path, monkeypatch):
+    import sys
+    from synopticon import headless
+    calls = _spawned(tmp_path, monkeypatch)
+
+    assert headless.main(["exec", "two", *command]) == 3
+    [(cmd, env)] = calls
+    assert cmd == [sys.executable, "-m", "synopticon", *command]
+    assert env["SYNOPTICON_STORAGE__DATA_DIR"] == str(tmp_path.resolve() / "two")
+    assert env["SYNOPTICON_NAS__PASSWORD"] == "secret2"
+
+
+@pytest.mark.parametrize("argv, reason", [
+    (["one", "apply", "--apply"], "invalid choice: 'apply'"),
+    (["one", "apply-all"], "invalid choice: 'apply-all'"),
+    (["one", "recluster"], "invalid choice: 'recluster'"),
+    (["nobody", "check"], "unknown account 'nobody'"),
+], ids=["apply", "apply-all", "recluster", "unknown-account"])
+def test_exec_refuses_before_spawning(argv, reason, tmp_path, monkeypatch, capsys):
+    from synopticon import headless
+    calls = _spawned(tmp_path, monkeypatch)
+
+    with pytest.raises(SystemExit) as exc:
+        headless.main(["exec", *argv])
+    assert exc.value.code
+    assert reason in capsys.readouterr().err
+    assert calls == []
+
+
 def test_shared_space_single_account(monkeypatch):
     monkeypatch.setenv("PASS_1", "secret")
     monkeypatch.setenv("SPBF_ACCOUNTS_JSON", json.dumps({"accounts": [
