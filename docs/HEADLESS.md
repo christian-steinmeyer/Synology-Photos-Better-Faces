@@ -12,7 +12,11 @@ No companion UI, ports, reverse proxy, or login. Recognition uses the upstream S
 
 All upstream settings can be overridden with SYNOPTICON_<SECTION>__<KEY> variables. Lists are JSON strings. SYNOPTICON_CONFIG=/dev/null selects an empty TOML source using upstream configuration support. The headless image does not include a .env file. Keep the live Compose file private; DSM/Docker administrators can inspect container environment variables. For passwords containing dollar signs, escape each dollar as two dollar signs in Compose. Use a DSM account with the appropriate Photos permissions and keep 2FA enabled; per-account otp_env can reference a temporary code during initial authorization if needed.
 
-The account roster contains password environment variable names, not passwords. Each account has independent sessions, person IDs and database at data/<account-id>/synopticon.db. Models are shared in models/.
+The account roster contains password environment variable names, not passwords.
+Each account has independent sessions, person IDs and database at data/<account-id>/synopticon.db.
+Its processes receive only its own password and code, as SYNOPTICON_NAS__PASSWORD and SYNOPTICON_NAS__OTP_CODE;
+no subprocess sees the roster's password and code variables or SPBF_ACCOUNTS_JSON.
+Models are shared in models/.
 
 The initial pass uses SPBF_EXTRACT_LIMIT=0 (all pending photos). Set a positive value to bound each cycle. SPBF_DOWNLOAD_MODELS=false disables automatic bootstrap; in that case you must provision core models first. Optional YOLO, AdaFace and MagFace weights may be installed separately; the pipeline can run with core models alone. Check model-weight license terms before use.
 

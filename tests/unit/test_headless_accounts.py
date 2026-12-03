@@ -40,7 +40,6 @@ def test_missing_secret_fails_closed(tmp_path, monkeypatch):
         load_accounts(path)
 
 def test_compose_only_configuration(tmp_path, monkeypatch):
-    import os
     from synopticon.headless import account_environment
     monkeypatch.setenv("SPBF_ACCOUNTS_JSON", json.dumps({"accounts": [
         {"id": "one", "username": "user1", "password_env": "PASS_1", "spaces": ["personal"],
@@ -51,14 +50,63 @@ def test_compose_only_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("PASS_2", "secret2")
     monkeypatch.setenv("SYNOLOGY_URL", "https://nas.example")
     entries = load_accounts()
-    one = account_environment(entries[0], data_root=tmp_path)
-    two = account_environment(entries[1], data_root=tmp_path)
+    one = account_environment(entries[0], entries, data_root=tmp_path)
+    two = account_environment(entries[1], entries, data_root=tmp_path)
     assert one["SYNOPTICON_NAS__PASSWORD"] == "secret1"
     assert one["SPBF_STAGING_PERSON_PERSONAL"] == "42"
     assert "SPBF_STAGING_PERSON_PERSONAL" not in two
     assert two["SYNOPTICON_NAS__PASSWORD"] == "secret2"
     assert two["SYNOPTICON_NAS__SPACES"] == '["personal", "shared"]'
     assert one["SYNOPTICON_STORAGE__DATA_DIR"] != two["SYNOPTICON_STORAGE__DATA_DIR"]
+
+
+def _two_accounts_with_codes(monkeypatch):
+    monkeypatch.setenv("SPBF_ACCOUNTS_JSON", json.dumps({"accounts": [
+        {"id": "one", "username": "user1", "password_env": "PASS_1", "otp_env": "OTP_1",
+         "spaces": ["personal"]},
+        {"id": "two", "username": "user2", "password_env": "PASS_2", "otp_env": "OTP_2",
+         "spaces": ["shared"]},
+    ]}))
+    for key, value in {"PASS_1": "secret1", "OTP_1": "111111", "PASS_2": "secret2",
+                       "OTP_2": "222222", "SYNOLOGY_URL": "https://nas.example",
+                       "SYNOPTICON_NAS__PASSWORD": "global-secret",
+                       "SYNOPTICON_NAS__OTP_CODE": "333333",
+                       "HTTPS_PROXY": "http://proxy:3128", "TZ": "Europe/Berlin"}.items():
+        monkeypatch.setenv(key, value)
+    return load_accounts()
+
+
+def test_account_environment_holds_only_its_own_credentials(tmp_path, monkeypatch):
+    from synopticon.headless import account_environment
+    entries = _two_accounts_with_codes(monkeypatch)
+    env = account_environment(entries[0], entries, data_root=tmp_path)
+    for key in ("PASS_1", "OTP_1", "PASS_2", "OTP_2", "SPBF_ACCOUNTS_JSON"):
+        assert key not in env
+    assert not {"secret2", "222222"} & set(env.values())
+    assert env["SYNOPTICON_NAS__PASSWORD"] == "secret1"
+    assert env["SYNOPTICON_NAS__OTP_CODE"] == "111111"
+    assert env["HTTPS_PROXY"] == "http://proxy:3128"
+    assert env["TZ"] == "Europe/Berlin"
+
+
+def test_model_download_receives_no_account_credentials(tmp_path, monkeypatch):
+    from synopticon import headless
+    from synopticon.pipeline import manifest
+    _two_accounts_with_codes(monkeypatch)
+    monkeypatch.setenv("SPBF_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SPBF_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(manifest, "load_manifest", lambda models_dir: {})
+    monkeypatch.setattr(headless, "run_pipeline", lambda *a, **k: None)
+    envs = []
+    monkeypatch.setattr(headless.subprocess, "run",
+                        lambda cmd, env, check: envs.append((cmd[3:5], env)))
+    assert headless.main(["once"]) == 0
+    [(command, env)] = envs
+    assert command == ["models", "download"]
+    assert not {"secret1", "111111", "secret2", "222222",
+                "global-secret", "333333"} & set(env.values())
+    assert "SPBF_ACCOUNTS_JSON" not in env
+    assert env["HTTPS_PROXY"] == "http://proxy:3128"
 
 
 def test_shared_space_single_account(monkeypatch):
@@ -75,7 +123,7 @@ def test_failures_do_not_skip_other_accounts_or_spaces(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from synopticon import headless
 
-    def environment(account, *, data_root):
+    def environment(account, accounts, *, data_root):
         if account["id"] == "broken":
             raise ValueError("SYNOLOGY_URL is required")
         return {"ACCOUNT": account["id"]}
