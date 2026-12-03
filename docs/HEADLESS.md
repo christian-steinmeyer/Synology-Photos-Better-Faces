@@ -95,6 +95,11 @@ Suspicious existing labels (reassignment/merge proposals) and weak detections (p
 - `docker compose run --rm better-faces once`: sync, detect, cluster, and process queued native People operations.
 - `docker compose run --rm better-faces preview`: list the native writes queued per account and space (see [Preview](#preview)); reads only the local databases.
 - `docker compose run --rm better-faces evaluate`: run Synopticon's label holdout evaluation separately for each user's library.
+- `docker compose run --rm better-faces exec <account-id> <command> [args…]`: run one Synopticon command as one account,
+  e.g. `exec user1 eval grid '{"edge_threshold":[0.5,0.55,0.6]}'`.
+  Only `check`, `eval` and `report` are allowed, since none of them writes to the NAS or queues proposals;
+  `recluster` is refused because native review would write its proposals once SPBF_WRITE_ENABLED is on.
+  Use `eval grid`, which runs in memory, to compare parameters.
 - `docker compose up -d`: run the recurring headless scheduler.
 
 The initial scan can run across the entire library with `SPBF_EXTRACT_LIMIT=0`.
