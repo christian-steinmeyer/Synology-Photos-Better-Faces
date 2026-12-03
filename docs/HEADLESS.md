@@ -55,9 +55,27 @@ from one hour up to one week, behind fresh proposals;
 other spaces and accounts keep running.
 Until it succeeds, spbf-issues.json lists it as `deferred_native_proposal` with its last error.
 
+### Preview
+
+`preview` lists every face a run would write, before any switch is on.
+It reads only each account's database: no NAS session, no switch and no calibration approval needed.
+It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
+
+- its proposal, photo and local face;
+- `mode`: `auto_assign` or `unnamed_group`;
+- `target`: a person, an existing unnamed group,
+  or `new_group`, the one group its proposal creates in this space through staging;
+- `confidence` and whether it reaches SPBF_MIN_SIMILARITY (`auto_assign_eligible`);
+- `blocked_by`: the switches still off for its mode;
+- `outcome`: `write`, or why a run would not write it:
+  `write_budget`, `group_limit`, `retry_backoff`, `no_surviving_face` or `error`.
+
+Outcomes assume the `blocked_by` switches are on and that no write fails.
+The summary counts outcomes per mode, which is also logged, and per unnamed group.
+
 ## Calibrated automatic assignment
 
-Enable SPBF_AUTO_ASSIGN_ENABLED=true only alongside SPBF_CALIBRATION_APPROVED=true, after evaluating identity precision against your own labeled holdout. SPBF_MIN_SIMILARITY is an embedding similarity, NOT a calibrated probability. Existing named annotations are never automatically reassigned, merged or deleted.
+Enable SPBF_AUTO_ASSIGN_ENABLED=true only alongside SPBF_CALIBRATION_APPROVED=true, after evaluating identity precision against your own labeled holdout. `preview` shows which faces SPBF_MIN_SIMILARITY would auto-assign before you approve. SPBF_MIN_SIMILARITY is an embedding similarity, NOT a calibrated probability. Existing named annotations are never automatically reassigned, merged or deleted.
 
 Suspicious existing labels (reassignment/merge proposals) and weak detections (potential non-face hits) are exported as data/<account-id>/spbf-issues.json. Synology Photos does not expose a verified native “suspicious assignment” flag. These cases therefore cannot be represented accurately in Who's this? without removing an existing label. No automatic deletions are attempted.
 
@@ -75,7 +93,7 @@ Suspicious existing labels (reassignment/merge proposals) and weak detections (p
 - `docker compose run --rm better-faces accounts`: list configured DSM principals without exposing secrets.
 - `docker compose run --rm better-faces check`: verify NAS API access as every configured principal.
 - `docker compose run --rm better-faces once`: sync, detect, cluster, and process queued native People operations.
-- `docker compose run --rm better-faces preview`: dry-run queued native writes per account and space; no NAS changes.
+- `docker compose run --rm better-faces preview`: list the native writes queued per account and space (see [Preview](#preview)); reads only the local databases.
 - `docker compose run --rm better-faces evaluate`: run Synopticon's label holdout evaluation separately for each user's library.
 - `docker compose up -d`: run the recurring headless scheduler.
 

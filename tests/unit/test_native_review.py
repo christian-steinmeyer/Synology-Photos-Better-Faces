@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 import pytest
-from synopticon.native_review import Policy, _iou, _clip_bbox, _eligible_assign, _apply_unknown_face
+from synopticon.native_review import Policy, _iou, _clip_bbox, _mode, _apply_unknown_face
 
 def test_requires_calibration(monkeypatch):
     monkeypatch.setenv("SPBF_AUTO_ASSIGN_ENABLED", "true")
@@ -22,9 +22,9 @@ def test_bbox():
 
 def test_assignment_gate():
     row={"kind":"assign","confidence":0.95}
-    assert not _eligible_assign(row,Policy(auto_assign=False,calibrated=True))
-    assert not _eligible_assign(row,Policy(auto_assign=True,calibrated=False))
-    assert _eligible_assign(row,Policy(auto_assign=True,calibrated=True))
+    assert _mode(row,Policy(auto_assign=False,calibrated=True)) is None
+    assert _mode(row,Policy(auto_assign=True,calibrated=False)) is None
+    assert _mode(row,Policy(auto_assign=True,calibrated=True)) == "auto_assign"
 
 def test_does_not_overwrite_existing_annotation(monkeypatch):
     from synopticon import native_review as nr
@@ -340,6 +340,121 @@ def test_deferred_row_retried_after_backoff(monkeypatch):
     now[0] += 3600
     assert nr.process(conn, object(), "personal", policy)["unknown_groups"] == 1
     assert conn.execute("SELECT COUNT(*) FROM spbf_native_retry").fetchone()[0] == 0
+
+
+def _preview_queue(monkeypatch):
+    import json
+    from synopticon import native_review as nr
+    conn = _queue_db()
+    for row in [(1, "new_person", {"face_ids": [11, 12, 13]}, None),
+                (2, "assign", {"face_id": 21, "space": "personal", "person_id": 42}, .95),
+                (3, "low_confidence", {"face_id": 31, "space": "personal", "person_id": 43}, .5),
+                (4, "new_person", {"face_ids": []}, None),
+                (5, "assign", {"face_id": 51, "space": "shared", "person_id": 42}, .95)]:
+        rid, kind, payload, confidence = row
+        conn.execute("INSERT INTO review_queue VALUES (?,?,'pending',?,?,1,NULL)",
+                     (rid, kind, json.dumps(payload), confidence))
+    monkeypatch.setattr(nr, "_source_faces", lambda c, p, kind, run: [
+        (f, p.get("space", "personal"), 100 + f, (.1, .2, .3, .4))
+        for f in p.get("face_ids", [p.get("face_id")])])
+    return conn
+
+
+def _planned(result):
+    return [(e["review_id"], e["local_face_id"], e["mode"], e["outcome"]) for e in result["faces"]]
+
+
+def test_preview_lists_each_face_with_every_switch_off(monkeypatch):
+    from synopticon import native_review as nr
+    conn = _preview_queue(monkeypatch)
+    result = nr.preview(conn, "personal", nr.Policy(max_writes=3))
+    assert _planned(result) == [
+        (1, 11, "unnamed_group", "write"),
+        (1, 12, "unnamed_group", "write"),
+        (1, 13, "unnamed_group", "write"),
+        (4, None, "unnamed_group", "no_surviving_face"),
+        (2, 21, "auto_assign", "write_budget"),
+        (3, 31, "unnamed_group", "write_budget"),
+    ]
+    first, auto = result["faces"][0], result["faces"][4]
+    assert (first["photo_id"], first["target"]) == (111, {"new_group": True})
+    assert first["blocked_by"] == ["SPBF_WRITE_ENABLED", "SPBF_NATIVE_REVIEW_ENABLED"]
+    assert (auto["target"], auto["confidence"], auto["auto_assign_eligible"]) == (
+        {"person_id": 42}, .95, True)
+    assert auto["blocked_by"] == ["SPBF_WRITE_ENABLED", "SPBF_AUTO_ASSIGN_ENABLED",
+                                  "SPBF_CALIBRATION_APPROVED"]
+    assert result["summary"]["modes"]["unnamed_group"]["outcomes"] == {
+        "write": 3, "no_surviving_face": 1, "write_budget": 1}
+    assert result["summary"]["groups"] == [
+        {"review_id": 1, "target": {"new_group": True}, "outcomes": {"write": 3}},
+        {"review_id": 3, "target": {"new_group": True}, "outcomes": {"write_budget": 1}},
+    ]
+
+
+def test_preview_follows_the_switches_that_are_on(monkeypatch):
+    from synopticon import native_review as nr
+    conn = _preview_queue(monkeypatch)
+    nr._journal(conn)
+    nr._save_group(conn, 1, "personal", 91)
+    nr._note(conn, 1, 11, "personal", 111, 7, 91, "complete")
+    nr._record_failure(conn, 3, "personal", RuntimeError("conflict"))
+    result = nr.preview(conn, "personal", nr.Policy(native_review=True, max_faces_per_group=1))
+    assert _planned(result) == [
+        (1, 12, "unnamed_group", "write"),
+        (1, 13, "unnamed_group", "group_limit"),
+        (4, None, "unnamed_group", "no_surviving_face"),
+        (2, 21, "unnamed_group", "write"),
+        (3, 31, "unnamed_group", "retry_backoff"),
+    ]
+    assert result["faces"][0]["target"] == {"group_id": 91}
+    assert {tuple(e["blocked_by"]) for e in result["faces"]} == {("SPBF_WRITE_ENABLED",)}
+
+
+def test_preview_budget_goes_first_to_faces_the_switches_allow(monkeypatch):
+    from synopticon import native_review as nr
+    conn = _preview_queue(monkeypatch)
+    policy = nr.Policy(write=True, auto_assign=True, calibrated=True, max_writes=1)
+    planned = _planned(nr.preview(conn, "personal", policy))
+    assert (2, 21, "auto_assign", "write") in planned
+    assert (1, 11, "unnamed_group", "write") in planned
+
+
+def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypatch):
+    import json
+    from synopticon import config
+    from synopticon import native_review as nr
+    conn = _preview_queue(monkeypatch)
+    for name, value in {"SPBF_WRITE_ENABLED": "false", "SPBF_NATIVE_REVIEW_ENABLED": "false",
+                        "SPBF_AUTO_ASSIGN_ENABLED": "true",
+                        "SPBF_CALIBRATION_APPROVED": "false"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(config, "load_settings",
+                        lambda: SimpleNamespace(storage=SimpleNamespace(data_dir=tmp_path)))
+    monkeypatch.setattr(nr.store, "connect", lambda settings: conn)
+
+    def no_client(*a, **k):
+        raise AssertionError("preview must not open a NAS session")
+
+    monkeypatch.setattr(nr, "SynoClient", no_client)
+    assert nr.main(["preview", "--space", "personal"]) == 0
+    saved = json.loads((tmp_path / "spbf-preview-personal.json").read_text())
+    auto = next(e for e in saved["faces"] if e["review_id"] == 2)
+    assert (auto["mode"], auto["outcome"]) == ("auto_assign", "write")
+    assert auto["blocked_by"] == ["SPBF_WRITE_ENABLED", "SPBF_CALIBRATION_APPROVED"]
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_run_without_write_switch_writes_nothing(monkeypatch):
+    from synopticon import native_review as nr
+    conn = _preview_queue(monkeypatch)
+
+    def no_write(*a, **k):
+        raise AssertionError("no write without SPBF_WRITE_ENABLED")
+
+    monkeypatch.setattr(nr, "_apply_unknown_face", no_write)
+    monkeypatch.setattr(nr, "_staging_person", no_write)
+    stats = nr.process(conn, object(), "personal", nr.Policy(native_review=True))
+    assert (stats["proposals"], stats["skipped"], stats["face_writes"]) == (5, 4, 0)
 
 
 def test_report_omits_retries_of_settled_proposals(tmp_path):
