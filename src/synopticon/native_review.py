@@ -16,6 +16,8 @@ from pathlib import Path
 import time
 from typing import Iterable
 
+import numpy as np
+
 from synopticon import audit
 from synopticon.db import store
 from synopticon.syno import foto
@@ -108,6 +110,16 @@ def _journal(conn) -> None:
             PRIMARY KEY (review_id, space)
         )
     """)
+    conn.execute("""CREATE INDEX IF NOT EXISTS spbf_native_face
+        ON spbf_native_journal(space, local_face_id)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS spbf_review_members (
+        space TEXT NOT NULL, face_id INTEGER NOT NULL, photo_id INTEGER NOT NULL,
+        review_id INTEGER NOT NULL, run_id INTEGER, action TEXT NOT NULL,
+        predicted INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (space, face_id), UNIQUE (space, review_id)
+    )""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS spbf_review_pool
+        ON spbf_review_members(space, action, predicted)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS spbf_native_retry (
         review_id INTEGER NOT NULL, space TEXT NOT NULL,
         failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, error TEXT NOT NULL,
@@ -147,6 +159,140 @@ def _save_group(conn, review_id: int, space: str, person_id: int):
         (review_id, space, person_id),
     )
     conn.commit()
+
+
+# Review-only complete-link cutoff, independent of automatic assignment.
+REVIEW_COSINE = 0.60
+
+
+@dataclass(frozen=True)
+class ReviewFace:
+    review_id: int
+    face_id: int
+    photo_id: int
+    run_id: int | None
+
+
+def _evidence(conn, face: ReviewFace, space, predicted):
+    mapping = conn.execute("""
+        SELECT c.map_space, c.mapped_person_id FROM cluster_members m
+        JOIN clusters c ON c.run_id=m.run_id AND c.cluster_id=m.cluster_id
+        WHERE m.run_id=? AND m.face_id=?
+    """, (face.run_id, face.face_id)).fetchone()
+    if mapping and mapping["mapped_person_id"] is not None and (
+        mapping["map_space"], mapping["mapped_person_id"]
+    ) != (space, predicted):
+        return {}
+    vectors = {}
+    for row in conn.execute("""
+        SELECT model, model_version, dim, vec FROM embeddings
+        WHERE face_id=? AND variant='orig'
+    """, (face.face_id,)):
+        if len(row["vec"]) != 4 * row["dim"]:
+            return {}
+        vec = np.frombuffer(row["vec"], dtype=np.float32)
+        norm = np.linalg.norm(vec)
+        if not np.isfinite(norm) or norm <= 0:
+            return {}
+        vectors[row["model"], row["model_version"], row["dim"]] = vec / norm
+    return vectors
+
+
+def _fits(conn, space, predicted, face, members):
+    # Reject co-occurrence and weak links, including chains A~B~C where A!~C.
+    if any(m.photo_id == face.photo_id for m in members):
+        return False
+    probe = _evidence(conn, face, space, predicted)
+    if not probe:
+        return False
+    for member in members:
+        other = _evidence(conn, member, space, predicted)
+        if probe.keys() != other.keys() or any(
+            probe[k] @ other[k] < REVIEW_COSINE for k in probe
+        ):
+            return False
+    return True
+
+
+def _unnamed(client, space, group_id):
+    try:
+        person = foto.get_person(client, space, group_id)
+    except LookupError:
+        return False
+    return (person.id == group_id and getattr(person, "space", space) == space
+            and not (person.name or "").strip())
+
+
+class ReviewGroups:
+    """One account DB and space. Only explicitly compatible actions share a pool."""
+
+    def __init__(self, conn, space, limit):
+        self.conn, self.space, self.limit = conn, space, limit
+        self.planned = {}
+
+    def choose(self, action, predicted, face, *, client=None, pinned=None):
+        """Return a native ID or, in preview, a provisional seed review ID."""
+        conn, space = self.conn, self.space
+        candidates = {}
+        for row in conn.execute("""
+            SELECT m.*, g.person_id FROM spbf_review_members m
+            JOIN spbf_native_groups g ON g.review_id=m.review_id AND g.space=m.space
+            WHERE m.space=? AND m.action=? AND m.predicted=? AND m.retired=0
+            ORDER BY m.review_id
+        """, (space, action, predicted)):
+            if pinned is not None and row["person_id"] != pinned:
+                continue
+            if row["review_id"] == face.review_id:
+                continue
+            candidates.setdefault(row["person_id"], []).append(
+                ReviewFace(row["review_id"], row["face_id"], row["photo_id"], row["run_id"])
+            )
+        for (pool, identity, target), members in self.planned.items():
+            if (pool, identity) == (action, predicted):
+                candidates.setdefault(target, []).extend(members)
+        for target, members in candidates.items():
+            if len(members) >= self.limit or not _fits(conn, space, predicted, face, members):
+                continue
+            if client is None or _unnamed(client, space, target):
+                return target
+            conn.execute("""
+                UPDATE spbf_review_members SET retired=1 WHERE space=? AND review_id IN
+                (SELECT review_id FROM spbf_native_groups WHERE space=? AND person_id=?)
+            """, (space, space, target))
+            conn.commit()
+        return None
+
+    def reserve(self, action, predicted, face, client):
+        conn, space = self.conn, self.space
+        prior = conn.execute("""
+            SELECT * FROM spbf_review_members WHERE space=? AND face_id=?
+        """, (space, face.face_id)).fetchone()
+        if prior:
+            if (prior["review_id"] != face.review_id or prior["retired"]
+                    or prior["action"] != action or prior["predicted"] != predicted):
+                raise RuntimeError("Face already reserved by another review")
+            # A direct add may have succeeded before timeout. Never interpret
+            # its destination as staging and separate a human's named face.
+            target = _group_person(conn, face.review_id, space)
+            if target and self.choose(action, predicted, face, client=client, pinned=target) is None:
+                # A seed can have a saved ID but no peers after interrupted separate.
+                seed = conn.execute("""
+                    SELECT state FROM spbf_native_journal WHERE review_id=? AND local_face_id=?
+                """, (face.review_id, face.face_id)).fetchone()
+                if seed and seed["state"] == "separating" and _unnamed(client, space, target):
+                    return target
+                raise RuntimeError("Interrupted group write needs manual review")
+            return target
+        target = self.choose(action, predicted, face, client=client)
+        conn.execute("""
+            INSERT INTO spbf_review_members
+            (space, face_id, photo_id, review_id, run_id, action, predicted)
+            VALUES (?,?,?,?,?,?,?)
+        """, (space, face.face_id, face.photo_id, face.review_id, face.run_id, action, predicted))
+        if target:
+            _save_group(conn, face.review_id, space, target)
+        conn.commit()
+        return target
 
 
 def _source_faces(conn, payload: dict, kind: str, run_id: int | None):
@@ -216,8 +362,7 @@ def _add_face(conn, client, space, photo_id, bbox, person_id, review_id, face_id
     """Create face and verify readback; recover ambiguous API responses by reread."""
     existing = _matching_face(foto.list_item_faces(client, space, photo_id), bbox)
     if existing:
-        _note(conn, review_id, face_id, space, photo_id, existing.face_id, existing.person_id, "found")
-        return existing
+        raise RuntimeError("Face appeared during write preparation, retry with fresh annotations")
     x1, y1, x2, y2 = bbox
     api = client.api_name(space, "Browse.Person")
     params = {"id_item": photo_id, "face": [{
@@ -246,6 +391,7 @@ def _add_face(conn, client, space, photo_id, bbox, person_id, review_id, face_id
 
 def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, current):
     api = client.api_name(space, "Browse.Person")
+    source_person = current.person_id
     # Write intent before the non-atomic API operation, then reconcile from readback.
     _note(conn, review_id, local_id, space, photo_id, current.face_id, current.person_id,
           "separating")
@@ -259,7 +405,8 @@ def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, 
     _log(conn, "separate_unnamed", space, {"face_id": current.face_id,
                                           "review_id": review_id}, response, True)
     found = _matching_face(foto.list_item_faces(client, space, photo_id), bbox)
-    if not found or found.face_id != current.face_id or found.person_id is None or found.name:
+    if (not found or found.face_id != current.face_id or found.person_id is None
+            or found.person_id == source_person or found.name):
         raise RuntimeError("New unnamed person not verified after separate")
     # Commit the group ID first. A crash here must never mark its first
     # face complete while leaving the group ID unavailable for later faces.
@@ -437,7 +584,9 @@ def process(conn, client, space: str, policy: Policy) -> dict:
              "skipped": 0, "failed": 0, "deferred": 0, "face_writes": 0}
     if not (policy.native_review or policy.auto_assign):
         return stats
+    groups = ReviewGroups(conn, space, policy.max_faces_per_group)
     staging_id = None
+    completed_groups = set()
     for row in rows:
         row_id = int(row["item_id"])
         mode = _mode(row, policy)
@@ -464,9 +613,6 @@ def process(conn, client, space: str, policy: Policy) -> dict:
                 continue
             person_id = _predicted_person(payload) if automatic else None
             group_id = _group_person(conn, row_id, space)
-            # Staging only seeds a space's group; an established one never needs it.
-            if pending and not automatic and group_id is None and staging_id is None:
-                staging_id = _staging_person(conn, client, space)
             for face_id, face_space, photo_id, bbox in pending[:policy.max_faces_per_group]:
                 if stats["face_writes"] >= policy.max_writes:
                     return stats
@@ -475,6 +621,24 @@ def process(conn, client, space: str, policy: Policy) -> dict:
                 if automatic:
                     _direct_assign(conn, client, row_id, face_id, face_space, photo_id, bbox, person_id)
                 else:
+                    if conn.execute("""
+                        SELECT 1 FROM spbf_native_journal
+                        WHERE space=? AND local_face_id=? AND review_id<>?
+                        UNION ALL SELECT 1 FROM spbf_review_members
+                        WHERE space=? AND face_id=? AND review_id<>?
+                    """, (space, face_id, row_id, space, face_id, row_id)).fetchone():
+                        raise RuntimeError("Face already journaled by another review")
+                    if row["kind"] in ASSIGN_KINDS and payload.get("person_id"):
+                        face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
+                        group_id = groups.reserve("assignment", _predicted_person(payload), face, client)
+                    elif group_id and not _unnamed(client, space, group_id):
+                        if conn.execute("""
+                            SELECT 1 FROM spbf_native_journal WHERE review_id=? AND local_face_id=?
+                        """, (row_id, face_id)).fetchone():
+                            raise RuntimeError("Interrupted group write needs manual review")
+                        group_id = None
+                    if group_id is None and staging_id is None:
+                        staging_id = _staging_person(conn, client, space)
                     group_id = _apply_unknown_face(conn, client, row_id, face_id,
                                                    face_space, photo_id, bbox, group_id, staging_id)
             _clear_failure(conn, row_id, space)
@@ -485,7 +649,8 @@ def process(conn, client, space: str, policy: Policy) -> dict:
                 if automatic:
                     stats["assigned"] += 1
                 else:
-                    stats["unknown_groups"] += 1
+                    completed_groups.add(group_id)
+                    stats["unknown_groups"] = len(completed_groups)
         except Exception as exc:
             stats["failed"] += 1
             LOG.exception("Could not apply proposal review_id=%s space=%s", row_id, space)
@@ -502,6 +667,7 @@ def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
     """Each proposal's faces as `process` would treat them under policy with writes on,
     if no write failed."""
     plan: dict[int, list[dict]] = {}
+    groups = ReviewGroups(conn, space, policy.max_faces_per_group)
     writes = 0
     for row in _queued(conn, space):
         mode = _mode(row, policy)
@@ -538,6 +704,17 @@ def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
                 else:
                     writes += 1
                     outcome = "write"
+                if (mode == "unnamed_group" and row["kind"] in ASSIGN_KINDS
+                        and payload.get("person_id") and not group_id):
+                    face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
+                    predicted = _predicted_person(payload)
+                    candidate = groups.choose("assignment", predicted, face)
+                    if candidate:
+                        target = ({"group_id": candidate} if candidate > 0 else
+                                  {"new_group": True, "seed_review_id": -candidate})
+                    if outcome == "write":
+                        key = ("assignment", predicted, candidate or -row_id)
+                        groups.planned.setdefault(key, []).append(face)
                 entries.append({**entry, "photo_id": photo_id, "local_face_id": face_id,
                                 "target": target, "outcome": outcome})
             plan[row_id] = entries
@@ -548,13 +725,16 @@ def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
 
 def _summary(faces: list[dict]) -> dict:
     modes: dict[str, dict] = {}
-    groups: dict[int, dict] = {}
+    groups: dict[tuple, dict] = {}
     for entry in faces:
         mode = modes.setdefault(entry["mode"], {"blocked_by": entry["blocked_by"],
                                                 "outcomes": Counter()})
         mode["outcomes"][entry["outcome"]] += 1
         if entry["mode"] == "unnamed_group" and entry["target"]:
-            group = groups.setdefault(entry["review_id"], {
+            target = entry["target"]
+            key = (("existing", target["group_id"]) if "group_id" in target else
+                   ("new", target.get("seed_review_id", entry["review_id"])))
+            group = groups.setdefault(key, {
                 "review_id": entry["review_id"], "target": entry["target"], "outcomes": Counter()})
             group["outcomes"][entry["outcome"]] += 1
     return {"modes": modes, "groups": list(groups.values())}
