@@ -55,6 +55,22 @@ from one hour up to one week, behind fresh proposals;
 other spaces and accounts keep running.
 Until it succeeds, spbf-issues.json lists it as `deferred_native_proposal` with its last error.
 
+### Unnamed review groups
+
+Within one account database and space, non-automatic `assign` and
+`low_confidence` proposals can share an unnamed group across runs. They must
+predict the same person, have no conflicting cluster mapping, come from
+different photos and match every member at cosine ≥ 0.60 on every original
+embedding model (same versions and dimensions). Missing or inconsistent
+evidence keeps faces separate. This conservative review heuristic has no
+effect on automatic assignment. A full group (`SPBF_MAX_GROUP_FACES`) starts
+overflow in another group. `new_person` still groups by proposal and space.
+
+The writer checks the native ID and name before reuse. A named, missing or
+redirected group stops receiving faces. Interrupted writes with an ambiguous
+destination need manual review. Existing groups without membership evidence
+from this version stay separate.
+
 ### Preview
 
 `preview` lists every face a run would write, before any switch is on.
@@ -64,7 +80,8 @@ It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 - its proposal, photo and local face;
 - `mode`: `auto_assign` or `unnamed_group`;
 - `target`: a person, an existing unnamed group,
-  or `new_group`, the one group its proposal creates in this space through staging;
+  or `new_group` (later proposals joining a planned group include
+  `seed_review_id`). Existing targets are provisional until checked live;
 - `confidence` and whether it reaches SPBF_MIN_SIMILARITY (`auto_assign_eligible`);
 - `blocked_by`: the switches still off for its mode;
 - `outcome`: `write`, or why a run would not write it:
