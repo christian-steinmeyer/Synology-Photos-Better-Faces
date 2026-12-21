@@ -1485,6 +1485,24 @@ def eval_holdout(
     typer.echo(json.dumps(metrics, indent=2))
 
 
+@eval_app.command("routing")
+def eval_routing(
+    mask_fraction: float = typer.Option(0.2, min=0.01, max=0.99),
+    seed: int = typer.Option(42, min=0),
+    cohorts: Path | None = typer.Option(None, exists=True, dir_okay=False),
+    floor: list[float] = typer.Option([0.75, 0.8, 0.85, 0.9, 0.95], min=0, max=1),
+):
+    """Simulate routing on masked SQLite labels without enabling any writes."""
+    from synopticon.eval.routing import read_snapshot
+
+    try:
+        groups = json.loads(cohorts.read_text()) if cohorts else {}
+        report = read_snapshot(_settings(), mask_fraction, seed, floor, groups)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, indent=2, allow_nan=False))
+
+
 @eval_app.command("corrupt")
 def eval_corrupt(
     fraction: float = typer.Option(0.05, help="Share of correct tags to move to the wrong person."),

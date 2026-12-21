@@ -90,6 +90,37 @@ It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 Outcomes assume the `blocked_by` switches are on and that no write fails.
 The summary counts outcomes per mode, which is also logged, and per unnamed group.
 
+## Read-only routing calibration
+
+Run against an existing account SQLite database with cached embeddings and labels.
+
+```sh
+docker compose run --rm better-faces exec user1 eval routing --seed 42 --floor 0.8 --floor 0.9
+```
+
+The command opens SQLite read-only and computes the graph in memory. It prints JSON
+without contacting the NAS, creating proposals or changing any switches. It simulates
+new faces by withholding matched face annotations and their corresponding person–photo
+tags in memory. Only live, listed identities with complete embeddings and at least three
+matched examples can contribute held-out faces. Photo-only labels can still train the model.
+
+Compare the cluster and nearest-person curves separately. Each floor selects proposals
+at or above that similarity after the detector check. Precision is correct selections
+divided by selections. Coverage is selections divided by all masked faces in that slice,
+including those without proposals. A zero denominator gives JSON `null`. Existing
+cross-reference filters still apply, so lowering a floor cannot recover suppressed proposals.
+The simulation skips missing or invalid detector scores and scores below the inspection
+cutoff of 0.50. This heuristic needs separate false-positive validation. All remaining
+identities stay in simulated review until calibrated, even when selected in a curve.
+
+Inspect `by_space`, `by_detector` and per-face reasons. To check manually verified
+subgroups, pass `--cohorts /path/to/cohorts.json` with a container-readable file like
+`{"lookalikes":[12,34],"young_children":[56,78]}` using that account's local face IDs.
+Only masked members count. Keep reports private. Synology labels can be wrong and a
+face-level split can include similar photos on both sides. Check errors and sample sizes
+on independent examples before trusting a floor. This report grants no write approval.
+Verify both paths on disposable photos before enabling automatic writes.
+
 ## Calibrated automatic assignment
 
 Enable SPBF_AUTO_ASSIGN_ENABLED=true only alongside SPBF_CALIBRATION_APPROVED=true, after evaluating identity precision against your own labeled holdout. `preview` shows which faces SPBF_MIN_SIMILARITY would auto-assign before you approve. SPBF_MIN_SIMILARITY is an embedding similarity, NOT a calibrated probability. Existing named annotations are never automatically reassigned, merged or deleted.
