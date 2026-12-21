@@ -71,6 +71,36 @@ redirected group stops receiving faces. Interrupted writes with an ambiguous
 destination need manual review. Existing groups without membership evidence
 from this version stay separate.
 
+### Simulate new-face routing
+
+Use an account ID and a space from the configured roster. The first example
+shows the conservative baseline. The second tries hypothetical similarity
+floors for cluster and nearest-person predictions.
+
+```sh
+docker compose run --rm better-faces routing-preview user1 personal
+docker compose run --rm better-faces routing-preview user1 personal --cluster-floor 0.90 --nearest-floor 0.95
+```
+
+The numbers are examples. Each omitted source floor sends valid faces to
+review. The command ignores the live assignment and write switches, opens the
+existing SQLite database read-only, and replaces only
+`data/<account-id>/spbf-routing-<space>.json`. It never contacts the NAS.
+The report contains private identifiers. It cannot authorize writes.
+
+Each pending new-face proposal gets an action and reason. Check the detector,
+detection score, prediction source, similarity and applicable floor separately.
+The detector cutoff (`--detector-floor`, default 0.50) is an inspection
+heuristic. Missing or weak detections, unresolved targets, existing synced
+annotations and previous write attempts are skipped. The preview includes
+pending proposals across runs and skips repeated face IDs. Review groups use
+local seed face IDs within this simulation. They do not predict native group
+IDs or visibility in Who's this?.
+
+Use this report to compare policies against the same snapshot. It does not
+measure accuracy, account for write budgets or retries, or change the current
+writer. Use `preview` below to inspect the writer's actual plan.
+
 ### Preview
 
 `preview` lists every face a run would write, before any switch is on.

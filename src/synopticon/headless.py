@@ -168,6 +168,12 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
         commands.add_parser(name)
+    routing = commands.add_parser("routing-preview", help="simulate new-face routes offline")
+    routing.add_argument("account")
+    routing.add_argument("space", choices=("personal", "shared"))
+    routing.add_argument("--cluster-floor", type=float)
+    routing.add_argument("--nearest-floor", type=float)
+    routing.add_argument("--detector-floor", type=float, default=0.50)
     exec_parser = commands.add_parser(
         "exec", help="run one synopticon command that never writes to the NAS, as one account")
     exec_parser.add_argument("account")
@@ -177,6 +183,17 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_root = Path(os.environ.get("SPBF_DATA_DIR", "/data")).resolve()
     accounts = load_accounts()
+    if args.command == "routing-preview":
+        from .headless_routing import preview
+        account = next((a for a in accounts if a["id"] == args.account), None)
+        if not account or args.space not in account["spaces"]:
+            routing.error("unknown account or unconfigured space")
+        floors = {"cluster": args.cluster_floor, "nearest": args.nearest_floor}
+        if any(v is not None and not 0 <= v <= 1 for v in [*floors.values(), args.detector_floor]):
+            routing.error("floors must be finite values in [0, 1]")
+        preview(data_root / args.account, args.space, floors, args.detector_floor,
+                _positive_int("SPBF_MAX_GROUP_FACES", 200))
+        return 0
     if args.command == "exec":
         account = next((a for a in accounts if a["id"] == args.account), None)
         if account is None:
