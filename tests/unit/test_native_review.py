@@ -228,6 +228,7 @@ def _queue_db():
 
 def test_multispace_group_completion_and_ids(monkeypatch):
     from synopticon import native_review as nr
+    monkeypatch.setattr(nr.foto, "get_person", lambda c, sp, pid: SimpleNamespace(id=pid, name=""))
     conn = _queue_db()
     conn.execute("INSERT INTO review_queue VALUES (1,'new_person','pending','{}',NULL,1,NULL)")
     bbox = (.1, .2, .3, .4)
@@ -259,6 +260,7 @@ def test_multispace_group_completion_and_ids(monkeypatch):
 
 def test_established_group_continues_without_staging(monkeypatch):
     from synopticon import native_review as nr
+    monkeypatch.setattr(nr.foto, "get_person", lambda c, sp, pid: SimpleNamespace(id=pid, name=""))
     conn = _queue_db()
     conn.execute("INSERT INTO review_queue VALUES (1,'new_person','pending','{}',NULL,1,NULL)")
     nr._journal(conn)
@@ -472,3 +474,178 @@ def test_report_omits_retries_of_settled_proposals(tmp_path):
     issues = json.loads((tmp_path / "spbf-issues.json").read_text())
     deferred = [i["review_id"] for i in issues if i["type"] == "deferred_native_proposal"]
     assert deferred == [1]
+
+
+def _review_library(monkeypatch):
+    """An isolated account with real local queries and an in-memory Photos API."""
+    import json
+    import struct
+    from synopticon import native_review as nr
+
+    conn = _queue_db()
+    conn.executescript("""
+        CREATE TABLE photos(space TEXT, id INT, width INT, height INT, deleted INT);
+        CREATE TABLE faces(face_id INT, space TEXT, photo_id INT, x INT, y INT, w INT, h INT);
+        CREATE TABLE embeddings(face_id INT, model TEXT, model_version TEXT, variant TEXT,
+                                dim INT, vec BLOB);
+        CREATE TABLE cluster_members(run_id INT, cluster_id INT, face_id INT);
+        CREATE TABLE clusters(run_id INT, cluster_id INT, map_space TEXT, mapped_person_id INT);
+        CREATE TABLE audit_log(id INTEGER PRIMARY KEY, ts INT, action TEXT, api TEXT,
+            params_json TEXT, response_json TEXT, success INT, review_item_id INT);
+    """)
+    photos, people, adds = {}, {}, []
+
+    def queue(fid, vector=(1, 0), predicted=42, space="personal", mapped=None, kind="assign"):
+        payload = dict(face_id=fid, space=space, person_id=predicted, face_ids=[fid])
+        conn.execute("INSERT INTO review_queue VALUES (NULL,?,'pending',?,.4,?,NULL)",
+                     (kind, json.dumps(payload), fid))
+        if conn.execute("SELECT 1 FROM faces WHERE face_id=?", (fid,)).fetchone():
+            return
+        conn.execute("INSERT INTO photos VALUES (?,?,100,100,0)", (space, fid))
+        conn.execute("INSERT INTO faces VALUES (?,?,?,10,20,20,20)", (fid, space, fid))
+        conn.execute("INSERT INTO cluster_members VALUES (?,?,?)", (fid, fid, fid))
+        conn.execute("INSERT INTO clusters VALUES (?,?,?,?)", (fid, fid, space, mapped or predicted))
+        if vector:
+            conn.execute("INSERT INTO embeddings VALUES (?,'test','1','orig',2,?)",
+                         (fid, struct.pack('ff', *vector)))
+
+    class Client:
+        def api_name(self, space, suffix):
+            return space
+
+        def version_for(self, api, version):
+            return version
+
+        def call(self, api, method, **kwargs):
+            if method == "add_face":
+                fid = kwargs["id_item"]
+                pid = kwargs["face"][0]["person_id"]
+                adds.append(pid)
+                photos[fid] = SimpleNamespace(face_id=fid, person_id=pid, name="",
+                                             bbox=SimpleNamespace(as_tuple=lambda: (.1,.2,.3,.4)))
+            else:
+                assert method == "separate" and "target_id" not in kwargs
+                pid = 901 + len(people)
+                people[pid] = SimpleNamespace(id=pid, name="")
+                photos[kwargs["face_id"][0]].person_id = pid
+            return {}
+
+    def lookup(client, space, pid):
+        if people[pid] is None:
+            raise LookupError(pid)
+        return people[pid]
+
+    monkeypatch.setattr(nr, "_staging_person", lambda *args: 5)
+    monkeypatch.setattr(nr.foto, "get_person", lookup)
+    monkeypatch.setattr(nr.foto, "list_item_faces",
+                        lambda c, sp, pid: [photos[pid]] if pid in photos else [])
+
+    def run(space="personal", limit=200):
+        return nr.process(conn, Client(), space, Policy(write=True, native_review=True,
+                                                        max_faces_per_group=limit))
+
+    return SimpleNamespace(conn=conn, queue=queue, run=run, people=people, adds=adds)
+
+
+def test_review_complete_link_across_runs_and_preview(monkeypatch):
+    from synopticon import native_review as nr
+    lib = _review_library(monkeypatch)
+    lib.queue(1)
+    lib.queue(2, (.8, .6), kind="low_confidence")
+    preview = nr.preview(lib.conn, "personal", Policy(native_review=True))
+    assert preview["faces"][1]["target"]["seed_review_id"] == 1
+    assert lib.run()["failed"] == 0
+    assert lib.adds == [5, 901]
+    assert len(lib.people) == 1
+    lib.queue(3, (.28, .96))  # close to face 2 only
+    lib.queue(4)
+    assert lib.run()["failed"] == 0
+    assert lib.adds == [5, 901, 5, 901]
+    assert lib.run()["face_writes"] == 0
+
+
+@pytest.mark.parametrize("change", ["named", "missing", "redirected"])
+def test_retire_review_group(monkeypatch, change):
+    lib = _review_library(monkeypatch)
+    lib.queue(1)
+    lib.run()
+    if change == "missing":
+        lib.people[901] = None
+    elif change == "named":
+        lib.people[901].name = "Named"
+    else:
+        lib.people[901].id = 777
+    lib.queue(2)
+    assert lib.run()["failed"] == 0
+    lib.people[901] = SimpleNamespace(id=901, name="")
+    lib.queue(3)
+    lib.run()
+    assert lib.adds == [5, 5, 902]
+
+
+def test_review_isolation_and_group_cap(monkeypatch):
+    first = _review_library(monkeypatch)
+    first.queue(1)
+    first.queue(2)
+    first.queue(3)
+    first.queue(4, predicted=43)
+    first.queue(5, mapped=44)
+    first.queue(6, vector=None)
+    first.queue(7, space="shared")
+    assert first.run(limit=2)["failed"] == 0
+    assert first.run("shared")["failed"] == 0
+    assert first.adds == [5, 901, 5, 5, 5, 5, 5]
+    second = _review_library(monkeypatch)
+    second.queue(1)
+    second.run()
+    assert second.adds == [5]
+
+
+def test_new_person_stays_proposal_scoped_and_face_is_not_reused(monkeypatch):
+    lib = _review_library(monkeypatch)
+    lib.queue(1, kind="new_person")
+    lib.queue(2, kind="new_person")
+    lib.queue(3)
+    lib.queue(3, predicted=43)
+    assert lib.run()["failed"] == 1
+    assert lib.adds == [5, 5, 5]
+    assert len(lib.people) == 3
+
+
+def test_interrupted_direct_add_never_separates_named_face(monkeypatch):
+    from synopticon import native_review as nr
+
+    lib = _review_library(monkeypatch)
+    lib.queue(1)
+    lib.run()
+    lib.queue(2)
+    original = nr._add_face
+
+    def timeout(*args):
+        original(*args)
+        raise TimeoutError
+
+    monkeypatch.setattr(nr, "_add_face", timeout)
+    assert lib.run()["failed"] == 1
+    monkeypatch.setattr(nr, "_add_face", original)
+    lib.conn.execute("UPDATE spbf_native_retry SET retry_at=0")
+    lib.people[901].name = "Named"
+    assert lib.run()["failed"] == 1
+    assert lib.adds == [5, 901]
+    assert len(lib.people) == 1
+
+
+def test_distinct_action_pool_and_changed_evidence(monkeypatch):
+    from synopticon import native_review as nr
+
+    lib = _review_library(monkeypatch)
+    lib.queue(1)
+    lib.run()
+    lib.queue(2)
+    groups = nr.ReviewGroups(lib.conn, "personal", 10)
+    face = nr.ReviewFace(2, 2, 2, 2)
+    assert groups.choose("other", 42, face) is None
+    assert groups.choose("assignment", 42, face) == 901
+    lib.conn.execute("DELETE FROM embeddings WHERE face_id=1")
+    assert lib.run()["failed"] == 0
+    assert lib.adds == [5, 5]
