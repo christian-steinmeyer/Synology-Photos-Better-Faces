@@ -147,7 +147,7 @@ Apply approved review items to the NAS. Dry-run unless `--apply` is given.
 | `--apply-merges` | off | Extra gate required before an ordinary `merge` (at least one unnamed side) is written. |
 | `--apply-merges-named` | off | Extra gate required before a `merge_named` — joining two people who *both* already have a name. Irreversible and destroys a human-assigned label, so it is deliberately not covered by `--apply-merges`. |
 | `--apply-reassigns` | off | Extra gate required before any reassign is written — it moves an existing (wrong) Synology face label to a different person via a single reversible `Person.separate` call. |
-| `--space TEXT` | `personal` | Space to write to. |
+| `--space TEXT` | all | Only apply items in one space. Each item is always written to its own space. |
 | `--report` | off | Print the audit trail afterward. |
 
 Every run (including dry-runs) appends a per-operation trace to `apply.log` in the project root, one line per writer call — useful for confirming what actually reached the NAS.
@@ -162,11 +162,20 @@ The one exception is `merge_named` (joining two already-named people): every suc
 | `--yes`, `-Y` | off | Skip the confirmation prompt (for scripted runs). |
 | `--apply-merges-named` | off | Include `merge_named` items. Required to apply them with `-Y`; interactively they get their own confirmation prompt instead. |
 | `--person-id INTEGER` | none | Scope to a single person id. |
-| `--space TEXT` | `personal` | Space to write to. |
+| `--space TEXT` | all | Only apply items in one space. Each item is always written to its own space. |
 | `--report` | off | Print the audit trail afterward. |
 
 ### `eval holdout`
 Mask a fraction of known labels, group the faces again, and measure recovery.
+
+`recovery_precision` counts every prediction whatever its confidence,
+so it cannot show where a similarity floor such as `[crossref] assign_sim` belongs.
+For each floor from 0.50 to 0.95 in steps of 0.05,
+`precision_at_<floor>` is the share of predictions at or above it that are right
+(`null` if none reach it),
+and `coverage_at_<floor>` the share of masked faces they cover.
+A prediction's confidence is the one its proposal would carry,
+whether it comes from the face's cluster or from its nearest person.
 
 | Option | Default | Description |
 |---|---|---|
@@ -176,6 +185,9 @@ Mask a fraction of known labels, group the faces again, and measure recovery.
 ### `eval corrupt`
 Measure how well wrong Synology tags are caught. Moves a sample of correct tags to the wrong person, groups the faces again in memory, and reports how many come back as a reassign to the right person (`recall`), how many reassigns it raised were right (`precision`), and how many untouched tags got a reassign they did not get without the corruption (`new_false_alarms`). `baseline_listed_reassigns` counts the reassigns already proposed without any corruption — some of them are Synology's own mistakes. Never writes to the database or the NAS. Worth running before approving reassigns in bulk, since the `[crossref]` defaults were tuned on a single library.
 
+`precision_at_<floor>` and `recall_at_<floor>` repeat `precision` and `recall`
+for only the reassigns whose confidence reaches the floor, 0.50 to 0.95 as in `eval holdout`.
+
 | Option | Default | Description |
 |---|---|---|
 | `--fraction FLOAT` | `0.05` | Share of correct tags to move to the wrong person. |
@@ -183,7 +195,8 @@ Measure how well wrong Synology tags are caught. Moves a sample of correct tags 
 | `--mode TEXT` | `both` | Who the wrong person is: `random`, `lookalike` (the most similar other person), or `both`. |
 
 ### `eval grid`
-Grid-search tunables; writes `eval_grid.csv` under `storage.data_dir`.
+Grid-search tunables; writes `eval_grid.csv` under `storage.data_dir`,
+one row of `eval holdout` metrics per combination, the per-floor ones included.
 
 | Argument / Option | Default | Description |
 |---|---|---|
@@ -223,7 +236,7 @@ Clear locally-computed data (faces, embeddings, face groups, and the review queu
 Typical use after changing `[detection]` scores: `synopticon reset` then `synopticon extract && synopticon cluster`.
 
 ### `clear-queue`
-Delete only the pending review-queue items so the next `cluster` run re-generates them from scratch. Pending rows regenerate cleanly — crossref re-inserts them, picking up any person names synced since the last run (handy when a face was suggested for a person who was still unnamed on the NAS when the faces were grouped). Approved, applied and rejected rows are the ledger crossref uses to avoid re-surfacing work you've already handled, so this command refuses to touch them; use `reset` if you truly want to rebuild everything. Never touches the NAS.
+Delete only the pending review-queue items so the next `cluster` run re-generates them from scratch. Pending rows regenerate cleanly — crossref re-inserts them, picking up any person names synced since the last run (handy when a face was suggested for a person who was still unnamed on the NAS when the faces were grouped). Approved, applied, hidden and rejected rows are left alone; use `reset` if you truly want to rebuild everything. Approved, applied and hidden rows keep crossref from suggesting the same thing again. Rejected rows do not: the next `cluster` run suggests them again, so use **Hide** in the review UI to dismiss a suggestion for good. Never touches the NAS.
 
 | Option | Default | Description |
 |---|---|---|

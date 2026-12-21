@@ -10,6 +10,46 @@ Dependency bumps are left out unless they change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- Group faces no longer suggests the same person for two faces in one photo, and Apply refuses a
+  reassign that would tag someone a second time on a photo. Such an item is now marked failed
+  instead of being written. Photos where a person was already tagged twice need fixing by hand in
+  Synology Photos. (#209)
+- The help for `clear-queue` and the Maintenance page no longer say that rejected suggestions stay
+  away. They come back on the next Group faces run. Hide is the way to dismiss one for good. (#207)
+
+### Added
+
+- Every review card now has Hide (`h`), not just suggested new people. A hidden suggestion is never
+  made again, where a rejected one can come back on the next Group faces run. The keyboard shortcut
+  list explains the difference. Hiding a suggested tag also stops the same face being suggested for
+  that person as a reassign, and the other way round. (#207)
+
+- A Crossref setting, `hidden_persons`, for people you hid in Synology Photos. `confident_only`
+  stops low-confidence suggestions for them and `skip` stops all suggestions that tag or move a face
+  to them; the default `suggest` keeps today's behaviour. Merges are not affected. The review page
+  also has a "Hide suggestions for hidden people" toggle. (#208)
+
+## [0.28.0] - 2026-12-10
+
+### Added
+
+- `eval holdout` and `eval corrupt` now report precision by confidence. Holdout gives precision and
+  coverage at confidence floors from 0.50 to 0.95, and corrupt gives the precision and recall of its
+  reassigns at the same floors, so you can see which bulk-approve floor is safe. (#175)
+
+### Fixed
+
+- A group holding faces from both the Personal and a Shared Space no longer suggests the faces from
+  one space for a person in the other. Approving such a suggestion tagged the wrong person or failed
+  on apply. (#174)
+- Apply now writes each approved item to the space it belongs to. Before, every assign and merge
+  went to the Personal Space unless you picked a space, so on a Shared Space library they failed
+  with error 120. Picking a space on the Apply page (or `apply --space`) now only limits which items
+  are applied, and the preview names the space each write targets. Items that already failed need
+  `synopticon clear-applies` and approving again. (#193)
+
 ## [0.27.0] - 2026-11-20
 
 ### Fixed
@@ -357,7 +397,8 @@ First tagged release.
 - Writeback no longer mixed up the two people in a merge.
 - Running out of video memory in the CUDA pipeline.
 
-[Unreleased]: https://github.com/fdebijl/synopticon/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/fdebijl/synopticon/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/fdebijl/synopticon/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/fdebijl/synopticon/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/fdebijl/synopticon/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/fdebijl/synopticon/compare/v0.24.0...v0.25.0

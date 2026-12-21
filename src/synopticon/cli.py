@@ -516,13 +516,14 @@ def reset(
 def clear_queue(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
 ):
-    """Delete only the PENDING review-queue items so `cluster` can re-generate them.
+    """Delete only the PENDING review-queue items so Group faces can re-generate them.
 
-    Pending rows regenerate cleanly on the next `cluster` run (crossref re-inserts
-    them fresh, picking up any person names synced since the last run). Approved,
-    applied and rejected rows are left untouched: they are the ledger crossref uses
-    to avoid re-surfacing work you have already handled, so this command refuses to
-    touch them. Never contacts the NAS.
+    Pending rows regenerate cleanly on the next Group faces run (`cluster`), which
+    re-inserts them fresh and picks up any person names synced since the last run.
+    Approved, applied, hidden and rejected rows are left untouched. Approved,
+    applied and hidden rows keep a suggestion from coming back; rejected ones are
+    suggested again on the next run. To dismiss a suggestion for good, Hide it in
+    the review UI. Never contacts the NAS.
     """
     settings = _settings()
     conn = _conn(settings)
@@ -1216,7 +1217,7 @@ def apply(
     apply_reassigns: bool = typer.Option(
         False, help="Extra gate required to apply reassigns (moves an existing Synology face label to a different person)."
     ),
-    space: str = typer.Option("personal"),
+    space: str = typer.Option(None, help="Limit to items in one space (default: all)."),
     show_audit: bool = typer.Option(False, "--report", help="Print the audit trail afterwards."),
 ):
     """Apply approved review items to the NAS. Dry-run unless --apply is given."""
@@ -1240,18 +1241,18 @@ def apply(
     get_emitter().phase("apply")
     if apply_:
         with SynoClient(settings, conn) as client:
-            writer = SynoWriter(client, conn, space)
+            writer = SynoWriter(client, conn)
             stats = apply_reviewed(
                 conn, writer, kind_set, person_id=person_id,
                 apply_merges=apply_merges, apply_merges_named=apply_merges_named,
-                apply_reassigns=apply_reassigns,
+                apply_reassigns=apply_reassigns, space=space,
             )
     else:
         typer.echo("DRY RUN (pass --apply to write to the NAS)")
         stats = apply_reviewed(
             conn, DryRunWriter(conn), kind_set, person_id=person_id,
             apply_merges=apply_merges, apply_merges_named=apply_merges_named,
-            apply_reassigns=apply_reassigns,
+            apply_reassigns=apply_reassigns, space=space,
         )
     typer.echo(f"{stats}")
     if show_audit:
@@ -1270,7 +1271,7 @@ def apply_all(
         "interactively they get a separate confirmation instead).",
     ),
     person_id: int = typer.Option(None, help="Scope to a single person id."),
-    space: str = typer.Option("personal"),
+    space: str = typer.Option(None, help="Limit to items in one space (default: all)."),
     show_audit: bool = typer.Option(False, "--report", help="Print the audit trail afterwards."),
 ):
     """Apply ALL approved review items — assigns, reassigns, and merges — to the NAS.
@@ -1291,6 +1292,7 @@ def apply_all(
         SynoWriter,
         apply_reviewed,
         configure_apply_logging,
+        item_space,
     )
 
     settings = _settings()
@@ -1298,14 +1300,19 @@ def apply_all(
     kind_set = set(ASSIGN_KINDS) | {REASSIGN_KIND, MERGE_KIND, MERGE_NAMED_KIND}
 
     placeholders = ",".join("?" for _ in kind_set)
-    counts = {
-        row["kind"]: row["n"]
+    in_scope = [
+        (row["kind"], json.loads(row["payload_json"]))
         for row in conn.execute(
-            f"SELECT kind, COUNT(*) AS n FROM review_queue "
-            f"WHERE status = 'approved' AND kind IN ({placeholders}) GROUP BY kind",
+            f"SELECT kind, payload_json FROM review_queue "
+            f"WHERE status = 'approved' AND kind IN ({placeholders}) ORDER BY item_id",
             sorted(kind_set),
         )
-    }
+    ]
+    if space is not None:
+        in_scope = [(k, p) for k, p in in_scope if item_space(k, p) == space]
+    counts: dict[str, int] = {}
+    for kind, _ in in_scope:
+        counts[kind] = counts.get(kind, 0) + 1
     total = sum(counts.values())
     if not total:
         typer.echo("nothing to do: no approved review items")
@@ -1326,12 +1333,9 @@ def apply_all(
             "people — irreversible and each destroys a human-assigned label:",
             fg="red",
         )
-        for row in conn.execute(
-            "SELECT payload_json FROM review_queue "
-            "WHERE status = 'approved' AND kind = ? ORDER BY item_id",
-            (MERGE_NAMED_KIND,),
-        ):
-            payload = json.loads(row["payload_json"])
+        for kind, payload in in_scope:
+            if kind != MERGE_NAMED_KIND:
+                continue
             a, b = payload.get("person_a") or {}, payload.get("person_b") or {}
             la = a.get("name") or a.get("person_id")
             lb = b.get("name") or b.get("person_id")
@@ -1357,10 +1361,11 @@ def apply_all(
 
     get_emitter().phase("apply")
     with SynoClient(settings, conn) as client:
-        writer = SynoWriter(client, conn, space)
+        writer = SynoWriter(client, conn)
         stats = apply_reviewed(
             conn, writer, kind_set, person_id=person_id,
             apply_merges=True, apply_merges_named=include_named, apply_reassigns=True,
+            space=space,
         )
     typer.echo(f"{stats}")
     if show_audit:
