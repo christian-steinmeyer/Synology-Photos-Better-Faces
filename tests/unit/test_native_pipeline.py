@@ -368,8 +368,8 @@ def partial_group(db_helpers, tmp_settings, monkeypatch):
 
     client = Client()
 
-    def run(live=True, enabled=True):
-        policy = review.Policy(native_review=enabled, write=live, max_writes=1)
+    def run(live=True, enabled=True, budget=1):
+        policy = review.Policy(native_review=enabled, write=live, max_writes=budget)
         return pipeline.invoke(h.conn, tmp_settings, [SPACE], policy, client if live else None)
 
     def plan():
@@ -513,3 +513,24 @@ def test_unwritten_assignment_drops_stale_destination_but_preserves_intent(accou
     pipeline._release_unwritten_assignments(conn, [SPACE])
     for table in ("spbf_native_groups", "spbf_review_members"):
         assert {r[0] for r in conn.execute(f"SELECT review_id FROM {table}")} == {2, 3}
+
+
+@pytest.mark.parametrize("budget", [1, 2, 3])
+def test_preview_projects_successful_recovery_within_budget(partial_group, budget):
+    a = partial_group
+    a.client.interrupt = True
+    assert a.run() == 1
+    assert a.run(live=False, budget=budget) == 0
+    assert [entry["outcome"] for entry in a.plan()] == ["retry_backoff"]
+    a.conn.execute("DELETE FROM spbf_native_retry")
+    a.conn.commit()
+    a.client.interrupt = False
+    assert a.run(live=False, budget=budget) == 0
+    expected = [(i, "write" if i <= budget else "write_budget") for i in range(1, 4)]
+    assert [(e["local_face_id"], e["outcome"]) for e in a.plan()] == expected
+    assert len(a.calls) == 2
+    assert a.conn.execute("SELECT state FROM spbf_native_journal").fetchone()[0] == "separating"
+    assert not a.conn.execute("SELECT * FROM spbf_native_groups").fetchone()
+    assert a.run(budget=budget) == 0
+    assert [(e["local_face_id"], e["outcome"]) for e in a.plan()] == expected
+    assert len(a.calls) == 2 + budget

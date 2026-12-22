@@ -347,7 +347,7 @@ def _recover(conn, client, space, policy):
     return entries, used, failed
 
 
-def _continue_groups(conn, fresh, previous, settings, meta):
+def _continue_groups(conn, fresh, previous, settings, meta, projected):
     """Reconnect an unambiguous surviving cluster to its original review and destination."""
     owners = defaultdict(set)
     completed = {}
@@ -392,7 +392,10 @@ def _continue_groups(conn, fresh, previous, settings, meta):
         if assigned.intersection(ids) or any(owners[f] - {rid} for f in ids):
             continue
         anchors = completed[rid]
-        if any(a["state"] != "complete" for a in anchors):
+        if any(
+            a["state"] != "complete" and (rid, a["space"], a["local_face_id"]) not in projected
+            for a in anchors
+        ):
             continue
         photos = {(meta[f]["space"], meta[f]["photo_id"]) for f in ids}
         photos.update((a["space"], a["photo_id"]) for a in anchors)
@@ -408,7 +411,11 @@ def _continue_groups(conn, fresh, previous, settings, meta):
             members[anchor["space"]].append(
                 review.ReviewFace(rid, anchor["local_face_id"], anchor["photo_id"], None)
             )
-        if any(not review._group_person(conn, rid, space) for space in members):
+        if any(
+            not review._group_person(conn, rid, space)
+            and not any((rid, space, face.face_id) in projected for face in members[space])
+            for space in members
+        ):
             continue
         if not all(
             review._fits(
@@ -522,7 +529,14 @@ def _phases(conn, settings, spaces, policy, client, persist):
 
     fresh = _match(conn, settings, data, meta, labels, native, disputed, person_photos)
     fresh.reassigns.clear()
-    _continue_groups(conn, fresh, previous, settings, meta)
+    # Model successful recovery without changing the journal or inventing a native ID.
+    projected = {
+        (e["review_id"], space, e["local_face_id"])
+        for space, (entries, _, _) in recovery.items()
+        for e in entries
+        if client is None and policy.native_review and e["outcome"] == "write"
+    }
+    _continue_groups(conn, fresh, previous, settings, meta, projected)
     fresh_run = _persist(conn, settings, fresh, previous)
     # Calibration needs the original partition including the disputed examples.
     params = json.loads(
