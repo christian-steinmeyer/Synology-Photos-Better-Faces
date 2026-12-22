@@ -25,10 +25,12 @@ from synopticon.syno.client import QuotedString, SynoClient
 
 LOG = logging.getLogger("spbf.native")
 ASSIGN_KINDS = frozenset({"assign", "low_confidence"})
-REVIEW_KINDS = frozenset({"new_person", "assign", "low_confidence"})
+REVIEW_KINDS = frozenset({"new_person", "assign", "low_confidence", "reassign"})
 SWITCHES = {"write": "SPBF_WRITE_ENABLED", "native_review": "SPBF_NATIVE_REVIEW_ENABLED",
+            "reassign_review": "SPBF_REASSIGN_REVIEW_ENABLED",
             "auto_assign": "SPBF_AUTO_ASSIGN_ENABLED", "calibrated": "SPBF_CALIBRATION_APPROVED"}
-MODE_SWITCHES = {"auto_assign": ("write", "auto_assign", "calibrated"),
+MODE_SWITCHES = {"reassign_review": ("write", "native_review", "reassign_review"),
+                 "auto_assign": ("write", "auto_assign", "calibrated"),
                  "unnamed_group": ("write", "native_review")}
 
 
@@ -41,6 +43,7 @@ class Policy:
     min_similarity: float = 0.90
     max_writes: int = 20
     max_faces_per_group: int = 200
+    reassign_review: bool = False
 
     @classmethod
     def from_env(cls, *, require_calibration: bool = True) -> "Policy":
@@ -389,7 +392,7 @@ def _add_face(conn, client, space, photo_id, bbox, person_id, review_id, face_id
     return found
 
 
-def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, current):
+def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, current, *, target=None, excluded=None):
     api = client.api_name(space, "Browse.Person")
     source_person = current.person_id
     # Write intent before the non-atomic API operation, then reconcile from readback.
@@ -397,7 +400,8 @@ def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, 
           "separating")
     try:
         response = client.call(api, "separate", version=client.version_for(api, 1),
-                               face_id=[current.face_id], name=QuotedString(""))
+                               face_id=[current.face_id], name=QuotedString(""),
+                               **({"target_id": target} if target else {}))
     except Exception:
         _log(conn, "separate_unnamed.error", space, {"face_id": current.face_id,
                                                    "review_id": review_id}, None, False)
@@ -406,7 +410,10 @@ def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, 
                                           "review_id": review_id}, response, True)
     found = _matching_face(foto.list_item_faces(client, space, photo_id), bbox)
     if (not found or found.face_id != current.face_id or found.person_id is None
-            or found.person_id == source_person or found.name):
+            or found.person_id == source_person or found.name
+            or (target and found.person_id != target)
+            or (excluded is not None and (found.person_id == excluded
+                                          or not _unnamed(client, space, found.person_id)))):
         raise RuntimeError("New unnamed person not verified after separate")
     # Commit the group ID first. A crash here must never mark its first
     # face complete while leaving the group ID unavailable for later faces.
@@ -494,6 +501,8 @@ def _similar_enough(row, policy: Policy) -> bool:
 
 
 def _mode(row, policy: Policy) -> str | None:
+    if row["kind"] == "reassign":
+        return "reassign_review" if policy.native_review and policy.reassign_review else None
     if policy.auto_assign and policy.calibrated and _similar_enough(row, policy):
         return "auto_assign"
     return "unnamed_group" if policy.native_review else None
@@ -557,14 +566,75 @@ def _backing_off(conn, review_id: int, space: str) -> bool:
 
 
 def _queued(conn, space: str):
-    return conn.execute("""
+    rows = conn.execute("""
         SELECT q.* FROM review_queue q
         LEFT JOIN spbf_native_retry r ON r.review_id=q.item_id AND r.space=?
-        WHERE q.status='pending' AND q.kind IN ('assign','low_confidence','new_person')
+        WHERE q.status='pending' AND q.kind IN ('assign','low_confidence','new_person','reassign')
         ORDER BY CASE WHEN r.failures IS NULL THEN 0 ELSE 1 END,
                  COALESCE(r.retry_at, 0),
                  CASE q.kind WHEN 'new_person' THEN 0 ELSE 1 END, q.item_id
     """, (space,)).fetchall()
+    # Multiple runs can leave competing predictions for the same native face.
+    # Do not let queue order break a tie or spend the preview budget twice.
+    claims = {}
+    for row in rows:
+        if row["kind"] != "reassign":
+            continue
+        try:
+            p = json.loads(row["payload_json"])
+            if p["space"] != space:
+                continue
+            key = (p["photo_id"], p["syno_face_id"])
+            claim = (p["face_id"], p["from_person_id"], p["person_id"])
+            if key not in claims:
+                claims[key] = (claim, row)
+            elif claims[key][0] != claim:
+                claims[key] = (None, None)
+        except (ValueError, KeyError, TypeError):
+            continue
+    ids = {r["item_id"] for _, r in claims.values() if r is not None}
+    return [r for r in rows if r["kind"] != "reassign" or r["item_id"] in ids]
+
+
+def _credible_disagreement(conn, row, payload, face, space):
+    """Fail closed on missing source evidence, ambiguous predictions or prior writes."""
+    predicted = payload.get("person_id")
+    source = payload.get("from_person_id")
+    native = payload.get("syno_face_id")
+    score, baseline = row["confidence"], payload.get("from_similarity")
+    margin = payload["nearest_person"].get("margin") if "nearest_person" in payload else 1.0
+    box = payload.get("bbox_normalized")
+    if (not all(type(v) is int and v > 0 for v in (predicted, source, native))
+            or source == predicted or not (payload.get("from_person_name") or "").strip()
+            or payload.get("photo_id") != face.photo_id
+            or not box or len(box) != 4 or not _clip_bbox(box)
+            or score is None or not 0.60 <= score <= 1
+            or baseline is None or not -1 <= baseline <= score - 0.10
+            or margin is None or not 0.10 <= margin <= 2):
+        return False
+    if conn.execute("""
+        SELECT 1 FROM spbf_native_journal WHERE space=? AND
+            (local_face_id=? OR (photo_id=? AND syno_face_id=?))
+        UNION ALL SELECT 1 FROM spbf_review_members WHERE space=? AND face_id=?
+    """, (space, face.face_id, face.photo_id, native, space, face.face_id)).fetchone():
+        return False
+    detection = conn.execute("SELECT det_score FROM faces WHERE face_id=?", (face.face_id,)).fetchone()
+    return (0.90 <= (detection["det_score"] or 0) <= 1
+            and bool(_evidence(conn, face, space, predicted)))
+
+
+def _live_source(client, space, photo_id, bbox, payload):
+    annotations = foto.list_item_faces(client, space, photo_id)
+    matches = [f for f in annotations if _iou(f.bbox.as_tuple(), bbox) >= 0.75]
+    if len(matches) != 1 or any(f.person_id == payload["person_id"] for f in annotations):
+        return None
+    current = matches[0]
+    if (current.face_id == payload["syno_face_id"]
+            and current.person_id == payload["from_person_id"]
+            and current.name == payload["from_person_name"]
+            and _iou(current.bbox.as_tuple(), payload["bbox_normalized"]) >= 0.75):
+        return current
+    return None
 
 
 def _proposal_faces(conn, row, space: str):
@@ -573,7 +643,13 @@ def _proposal_faces(conn, row, space: str):
     if row["kind"] != "new_person" and payload.get("space") != space:
         return None
     all_faces = _source_faces(conn, payload, row["kind"], row["run_id"])
-    return payload, all_faces, [f for f in all_faces if f[1] == space]
+    faces = [f for f in all_faces if f[1] == space]
+    if row["kind"] == "reassign" and faces and _pending_faces(conn, row["item_id"], faces):
+        local_id, _, photo_id, _ = faces[0]
+        face = ReviewFace(row["item_id"], local_id, photo_id, row["run_id"])
+        if not _credible_disagreement(conn, row, payload, face, space):
+            return None
+    return payload, all_faces, faces
 
 
 def process(conn, client, space: str, policy: Policy) -> dict:
@@ -616,6 +692,22 @@ def process(conn, client, space: str, policy: Policy) -> dict:
             for face_id, face_space, photo_id, bbox in pending[:policy.max_faces_per_group]:
                 if stats["face_writes"] >= policy.max_writes:
                     return stats
+                if mode == "reassign_review":
+                    current = _live_source(client, space, photo_id, bbox, payload)
+                    if current is None:
+                        stats["skipped"] += 1
+                        continue
+                    face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
+                    predicted = payload["person_id"]
+                    group_id = groups.reserve("reassign", predicted, face, client)
+                    if group_id in (predicted, current.person_id):
+                        raise RuntimeError("Review destination conflicts with identity evidence")
+                    stats["face_writes"] += 1
+                    group_id = _separate_unnamed(
+                        conn, client, space, photo_id, bbox, row_id, face_id, current,
+                        target=group_id, excluded=predicted,
+                    )
+                    continue
                 # Count attempts, including failed/ambiguous writes, against the budget.
                 stats["face_writes"] += 1
                 if automatic:
@@ -687,6 +779,9 @@ def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
                 if not all_faces:
                     plan[row_id] = [{**entry, "outcome": "no_surviving_face"}]
                 continue
+            if mode == "reassign_review":
+                entry["source"] = {"person_id": payload["from_person_id"],
+                                   "face_id": payload["syno_face_id"]}
             if mode == "auto_assign":
                 target = {"person_id": _predicted_person(payload)}
             else:
@@ -704,16 +799,17 @@ def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
                 else:
                     writes += 1
                     outcome = "write"
-                if (mode == "unnamed_group" and row["kind"] in ASSIGN_KINDS
+                if (mode != "auto_assign" and row["kind"] != "new_person"
                         and payload.get("person_id") and not group_id):
                     face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
                     predicted = _predicted_person(payload)
-                    candidate = groups.choose("assignment", predicted, face)
+                    action = "reassign" if mode == "reassign_review" else "assignment"
+                    candidate = groups.choose(action, predicted, face)
                     if candidate:
                         target = ({"group_id": candidate} if candidate > 0 else
                                   {"new_group": True, "seed_review_id": -candidate})
                     if outcome == "write":
-                        key = ("assignment", predicted, candidate or -row_id)
+                        key = (action, predicted, candidate or -row_id)
                         groups.planned.setdefault(key, []).append(face)
                 entries.append({**entry, "photo_id": photo_id, "local_face_id": face_id,
                                 "target": target, "outcome": outcome})
@@ -730,7 +826,7 @@ def _summary(faces: list[dict]) -> dict:
         mode = modes.setdefault(entry["mode"], {"blocked_by": entry["blocked_by"],
                                                 "outcomes": Counter()})
         mode["outcomes"][entry["outcome"]] += 1
-        if entry["mode"] == "unnamed_group" and entry["target"]:
+        if entry["mode"] != "auto_assign" and entry["target"]:
             target = entry["target"]
             key = (("existing", target["group_id"]) if "group_id" in target else
                    ("new", target.get("seed_review_id", entry["review_id"])))
@@ -748,7 +844,7 @@ def preview(conn, space: str, policy: Policy) -> dict:
     """
     _journal(conn)
     allowed = _plan(conn, space, policy)
-    everything = _plan(conn, space, replace(policy, native_review=True,
+    everything = _plan(conn, space, replace(policy, native_review=True, reassign_review=True,
                                             auto_assign=True, calibrated=True))
     faces = [{**entry, "blocked_by": [SWITCHES[s] for s in MODE_SWITCHES[entry["mode"]]
                                       if not getattr(policy, s)]}
@@ -789,7 +885,7 @@ def _report(conn, data_dir) -> None:
         output.append({"type": "deferred_native_proposal", **dict(row)})
     for row in conn.execute("""
         SELECT item_id, kind, payload_json, confidence FROM review_queue
-        WHERE status='pending' AND kind IN ('reassign','merge','merge_named')
+        WHERE status='pending' AND kind IN ('merge','merge_named')
         ORDER BY item_id
     """):
         output.append({"type": "identity_warning", "id": int(row["item_id"]),

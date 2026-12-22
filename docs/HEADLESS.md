@@ -1,6 +1,6 @@
 # Headless deployment — Synology Photos Better Faces
 
-No companion UI, ports, reverse proxy, or login. Recognition uses the upstream Synopticon sync, detection, embeddings, and clustering engine. Only native Synology Photos People albums are used for reviewing newly discovered people.
+No companion UI, ports, reverse proxy, or login. Recognition uses the upstream Synopticon sync, detection, embeddings, and clustering engine. Only native Synology Photos People albums are used for reviewing newly discovered people and optional identity disagreements.
 
 ## Configure and deploy
 
@@ -43,7 +43,7 @@ them to your Disk Station and other running services.
 
 ## Native Who's this? integration
 
-By default SPBF_WRITE_ENABLED=false. Enable BOTH SPBF_WRITE_ENABLED=true and SPBF_NATIVE_REVIEW_ENABLED=true only after validating on disposable photos for EACH account/space. The first face in an unnamed cluster is temporarily added to an existing staging person and separated with an empty name to create a native unnamed People group. Remaining faces are added directly to that new group. A pre-existing unnamed person is automatically selected as staging if available. Otherwise add staging_person_ids to the relevant SPBF_ACCOUNTS_JSON entry, e.g. `"staging_person_ids":{"personal":12345}`.
+By default SPBF_WRITE_ENABLED=false. Native review requires both SPBF_WRITE_ENABLED=true and SPBF_NATIVE_REVIEW_ENABLED=true. For new annotations, the first face in an unnamed cluster is temporarily added to an existing staging person and separated with an empty name to create a native unnamed People group. Remaining faces are added directly to that new group. A pre-existing unnamed person is automatically selected as staging if available. Otherwise add staging_person_ids to the relevant SPBF_ACCOUNTS_JSON entry, e.g. `"staging_person_ids":{"personal":12345}`.
 
 Writes are non-atomic, but a per-face journal records intentions and results, and subsequent runs reread Synology Photos before modifying anything. Interrupted operations can temporarily leave a face in the staging group until recovery. Every write is audited.
 
@@ -71,6 +71,29 @@ redirected group stops receiving faces. Interrupted writes with an ambiguous
 destination need manual review. Existing groups without membership evidence
 from this version stay separate.
 
+### Existing identity disagreements
+
+Moving an existing face **removes its current label**. This defaults to off.
+Set all three switches to true to opt in for the configured accounts.
+
+- `SPBF_WRITE_ENABLED`
+- `SPBF_NATIVE_REVIEW_ENABLED`
+- `SPBF_REASSIGN_REVIEW_ENABLED`
+
+For pending `reassign` proposals the writer requires detection score ≥ 0.90,
+similarity ≥ 0.60 and a lead of at least 0.10 over the current person and,
+for nearest-person predictions, the runner-up. These are conservative
+heuristics. Missing source evidence, conflicting predictions or cluster
+mappings, and previously handled faces are skipped. The writer rereads the
+photo and requires a unique box match (IoU ≥ 0.75), the original face ID,
+person ID and name, and no other face already on the predicted person.
+
+The writer calls `separate` with an empty name and checks the resulting face
+and unnamed person. It never adds or deletes an annotation for this move.
+Even with auto assignment enabled, the prediction only guides grouping.
+The same limits and compatibility checks above apply in a separate pool.
+An uncertain move is journaled and never replayed automatically.
+
 ### Preview
 
 `preview` lists every face a run would write, before any switch is on.
@@ -78,7 +101,8 @@ It reads only each account's database: no NAS session, no switch and no calibrat
 It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 
 - its proposal, photo and local face;
-- `mode`: `auto_assign` or `unnamed_group`;
+- `mode`: `auto_assign`, `unnamed_group` or `reassign_review`;
+- `source` gives the original person and native face IDs for a disagreement;
 - `target`: a person, an existing unnamed group,
   or `new_group` (later proposals joining a planned group include
   `seed_review_id`). Existing targets are provisional until checked live;
@@ -92,13 +116,15 @@ The summary counts outcomes per mode, which is also logged, and per unnamed grou
 
 ## Calibrated automatic assignment
 
-Enable SPBF_AUTO_ASSIGN_ENABLED=true only alongside SPBF_CALIBRATION_APPROVED=true, after evaluating identity precision against your own labeled holdout. `preview` shows which faces SPBF_MIN_SIMILARITY would auto-assign before you approve. SPBF_MIN_SIMILARITY is an embedding similarity, NOT a calibrated probability. Existing named annotations are never automatically reassigned, merged or deleted.
+Enable SPBF_AUTO_ASSIGN_ENABLED=true only alongside SPBF_CALIBRATION_APPROVED=true, after evaluating identity precision against your own labeled holdout. `preview` shows which faces SPBF_MIN_SIMILARITY would auto-assign before you approve. SPBF_MIN_SIMILARITY is an embedding similarity, NOT a calibrated probability. Auto assignment never changes an existing label.
 
-Suspicious existing labels (reassignment/merge proposals) and weak detections (potential non-face hits) are exported as data/<account-id>/spbf-issues.json. Synology Photos does not expose a verified native “suspicious assignment” flag. These cases therefore cannot be represented accurately in Who's this? without removing an existing label. No automatic deletions are attempted.
+Merge proposals and weak detections are exported to
+`data/<account-id>/spbf-issues.json`. Skipped disagreements do not create
+identity warnings. No automatic deletions are attempted.
 
 ## Limitations
 
-- Synology Photos uses unofficial APIs; compatibility varies by DSM and Photos release. Validate against your Disk Station before enabling writes.
+- Synology Photos uses unofficial APIs; compatibility varies by DSM and Photos release.
 - Shared Space writebacks and persistence across reindex remain unverified.
 - Identity suggestions cannot be displayed as candidate names in native Who's this?.
 - First start downloads the pinned core model weights unless SPBF_DOWNLOAD_MODELS=false; optional models require separate provisioning.

@@ -524,10 +524,15 @@ def _review_library(monkeypatch):
                 photos[fid] = SimpleNamespace(face_id=fid, person_id=pid, name="",
                                              bbox=SimpleNamespace(as_tuple=lambda: (.1,.2,.3,.4)))
             else:
-                assert method == "separate" and "target_id" not in kwargs
-                pid = 901 + len(people)
-                people[pid] = SimpleNamespace(id=pid, name="")
-                photos[kwargs["face_id"][0]].person_id = pid
+                assert method == "separate"
+                if "target_id" in kwargs:
+                    pid = kwargs["target_id"]
+                    assert people[pid].name == ""
+                else:
+                    pid = 901 + len(people)
+                    people[pid] = SimpleNamespace(id=pid, name="")
+                photo = photos[kwargs["face_id"][0]]
+                photo.person_id, photo.name = pid, ""
             return {}
 
     def lookup(client, space, pid):
@@ -544,7 +549,8 @@ def _review_library(monkeypatch):
         return nr.process(conn, Client(), space, Policy(write=True, native_review=True,
                                                         max_faces_per_group=limit))
 
-    return SimpleNamespace(conn=conn, queue=queue, run=run, people=people, adds=adds)
+    return SimpleNamespace(conn=conn, queue=queue, run=run, people=people, adds=adds,
+                           photos=photos, client=Client())
 
 
 def test_review_complete_link_across_runs_and_preview(monkeypatch):
@@ -649,3 +655,113 @@ def test_distinct_action_pool_and_changed_evidence(monkeypatch):
     lib.conn.execute("DELETE FROM embeddings WHERE face_id=1")
     assert lib.run()["failed"] == 0
     assert lib.adds == [5, 5]
+
+
+@pytest.fixture
+def disagreements(monkeypatch):
+    import json
+    from synopticon import native_review as nr
+
+    lib = _review_library(monkeypatch)
+    for fid in (1, 2):
+        lib.queue(fid, kind="reassign")
+        payload = dict(face_id=fid, photo_id=fid, space="personal", syno_face_id=fid,
+                       from_person_id=7, from_person_name="Alice", person_id=42,
+                       from_similarity=.3, bbox_normalized=[.1, .2, .3, .4])
+        lib.conn.execute("UPDATE review_queue SET payload_json=?, confidence=.99 WHERE item_id=?",
+                         (json.dumps(payload), fid))
+        lib.photos[fid] = SimpleNamespace(face_id=fid, person_id=7, name="Alice",
+                                         bbox=SimpleNamespace(as_tuple=lambda: (.1,.2,.3,.4)))
+    lib.conn.execute("ALTER TABLE faces ADD COLUMN det_score REAL DEFAULT .95")
+    lib.move = lambda **kwargs: nr.process(
+        lib.conn, lib.client, "personal",
+        Policy(native_review=True, auto_assign=True, calibrated=True, **kwargs))
+    return lib
+
+
+def test_disagreement_opt_in_preview_budget_and_human_edit(disagreements):
+    from synopticon import native_review as nr
+
+    lib = disagreements
+    first, second = nr.preview(lib.conn, "personal", Policy())["faces"]
+    assert first["source"] == {"face_id": 1, "person_id": 7}
+    assert first["target"] == {"new_group": True}
+    assert "SPBF_REASSIGN_REVIEW_ENABLED" in first["blocked_by"]
+    assert second["target"] == {"new_group": True, "seed_review_id": 1}
+    assert lib.move(write=True)["face_writes"] == 0
+    assert lib.move(reassign_review=True)["face_writes"] == 0
+    assert lib.move(write=True, reassign_review=True, max_writes=1)["face_writes"] == 1
+    assert lib.photos[1].person_id == 901
+    assert lib.photos[2].person_id == 7
+    assert lib.move(write=True, reassign_review=True)["face_writes"] == 1
+    assert lib.photos[2].person_id == 901
+    assert not lib.adds
+    lib.photos[1].person_id, lib.photos[1].name = 7, "Alice"
+    lib.conn.execute("UPDATE review_queue SET status='pending'")
+    assert lib.move(write=True, reassign_review=True)["face_writes"] == 0
+    assert lib.photos[1].person_id == 7
+
+
+@pytest.mark.parametrize("change", ["name", "person_id", "face_id", "bbox", "score", "margin",
+                                    "detector", "mapping", "missing"])
+def test_disagreement_skips_unsafe_source(disagreements, change):
+    lib = disagreements
+    lib.conn.execute("DELETE FROM review_queue WHERE item_id=2")
+    if change == "bbox":
+        lib.photos[1].bbox.as_tuple = lambda: (.5,.5,.7,.7)
+    elif change == "score":
+        lib.conn.execute("UPDATE review_queue SET confidence=.55")
+    elif change == "margin":
+        lib.conn.execute("UPDATE review_queue SET payload_json=json_set(payload_json,'$.from_similarity',.95)")
+    elif change == "detector":
+        lib.conn.execute("UPDATE faces SET det_score=.49")
+    elif change == "mapping":
+        lib.conn.execute("UPDATE clusters SET mapped_person_id=99")
+    elif change == "missing":
+        del lib.photos[1]
+    else:
+        setattr(lib.photos[1], change, "Renamed" if change == "name" else 999)
+    stats = lib.move(write=True, reassign_review=True)
+    assert stats["face_writes"] == stats["failed"] == 0
+    assert not lib.people and not lib.adds
+
+
+def test_disagreement_interrupted_move_is_never_replayed(disagreements, monkeypatch):
+    lib = disagreements
+    call = lib.client.call
+
+    def timeout(*args, **kwargs):
+        call(*args, **kwargs)
+        raise TimeoutError
+
+    monkeypatch.setattr(lib.client, "call", timeout)
+    assert lib.move(write=True, reassign_review=True, max_writes=1)["failed"] == 1
+    lib.photos[1].person_id, lib.photos[1].name = 7, "Alice"
+    lib.conn.execute("DELETE FROM spbf_native_retry")
+    monkeypatch.setattr(lib.client, "call", call)
+    assert lib.move(write=True, reassign_review=True)["face_writes"] == 1
+    assert lib.photos[1].person_id == 7
+
+
+def test_conflicting_predictions_do_not_compete_by_queue_order(disagreements):
+    from synopticon import native_review as nr
+
+    lib = disagreements
+    lib.conn.execute("""
+        UPDATE review_queue SET payload_json=(
+            SELECT json_set(payload_json, '$.person_id', 43) FROM review_queue WHERE item_id=1
+        ) WHERE item_id=2
+    """)
+    assert not nr.preview(lib.conn, "personal", Policy())["faces"]
+    assert lib.move(write=True, reassign_review=True)["face_writes"] == 0
+
+
+def test_disagreement_does_not_extend_named_group(disagreements):
+    lib = disagreements
+    lib.move(write=True, reassign_review=True, max_writes=1)
+    lib.people[901].name = "Human choice"
+    lib.photos[1].name = "Human choice"
+    assert lib.move(write=True, reassign_review=True)["failed"] == 0
+    assert lib.photos[1].name == "Human choice"
+    assert lib.photos[2].person_id == 902
+    assert not lib.adds
