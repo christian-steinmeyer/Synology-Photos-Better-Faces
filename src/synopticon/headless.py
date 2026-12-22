@@ -15,8 +15,7 @@ LOG = logging.getLogger("spbf.headless")
 VALID_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 VALID_ENV = re.compile(r"^[A-Z][A-Z0-9_]*$")
 VALID_SPACES = frozenset({"personal", "shared"})
-# apply and apply-all would bypass SPBF_WRITE_ENABLED. recluster would queue proposals
-# that native review writes once it is on, whatever their run.
+# Only expose commands that neither write to the NAS nor enqueue proposals.
 EXEC_COMMANDS = ("check", "eval", "report")
 
 
@@ -128,11 +127,10 @@ def run_pipeline(accounts: list[dict[str, Any]], *, data_root: Path, extract_lim
     failures = []
     for account in accounts:
         # Each process is isolated by its environment and per-account database.
-        # These commands only read Synology Photos; cluster modifies local DB.
+        # The native writer owns both matching phases for this account.
         commands = [
             ["sync"],
             ["extract", "--limit", str(extract_limit)] if extract_limit else ["extract"],
-            ["cluster"],
         ]
         try:
             env = account_environment(account, accounts, data_root=data_root)
@@ -141,20 +139,15 @@ def run_pipeline(accounts: list[dict[str, Any]], *, data_root: Path, extract_lim
                 subprocess.run([sys.executable, "-m", "synopticon", *command],
                                env=env, check=True)
                 LOG.info("account=%s command=%s completed", account["id"], command[0])
-            write_errors = []
-            for sp in account["spaces"]:
-                result = subprocess.run(
-                    [sys.executable, "-m", "synopticon.native_review", "run", "--space", sp],
-                    env=env, check=False,
-                )
-                if result.returncode:
-                    write_errors.append(sp)
+            result = subprocess.run(
+                [sys.executable, "-m", "synopticon.native_review", "run"], env=env, check=False,
+            )
             subprocess.run(
                 [sys.executable, "-m", "synopticon.native_review", "report"],
                 env=env, check=True,
             )
-            if write_errors:
-                raise RuntimeError("Native review failed in: " + ", ".join(write_errors))
+            if result.returncode:
+                raise RuntimeError("Native review failed")
         except Exception:
             failures.append(account["id"])
             LOG.exception("Account failed: %s", account["id"])
@@ -196,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
                                env=env, check=True)
             elif args.command == "evaluate":
                 subprocess.run([sys.executable, "-m", "synopticon", "eval", "holdout"],
+                               env=env, check=True)
+            elif args.command == "preview":
+                subprocess.run([sys.executable, "-m", "synopticon.native_review", "preview"],
                                env=env, check=True)
             else:
                 for sp in account["spaces"]:

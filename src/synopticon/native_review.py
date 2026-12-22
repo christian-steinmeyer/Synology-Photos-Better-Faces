@@ -433,8 +433,18 @@ def _separate_unnamed(conn, client, space, photo_id, bbox, review_id, local_id, 
 
 
 def _apply_unknown_face(conn, client, review_id, local_id, space, photo_id, bbox,
-                        group_person: int | None, staging_id: int | None) -> int:
+                        group_person: int | None, staging_id: int | None, *, recovery=False) -> int:
     current = _matching_face(foto.list_item_faces(client, space, photo_id), bbox)
+    if recovery:
+        if not current:
+            raise RuntimeError("Interrupted face is missing")
+        saved = conn.execute("""
+            SELECT syno_face_id FROM spbf_native_journal WHERE review_id=? AND local_face_id=?
+        """, (review_id, local_id)).fetchone()
+        if saved["syno_face_id"] not in (None, current.face_id):
+            raise RuntimeError("Interrupted face ID changed")
+        if group_person and (current.person_id != group_person or current.name):
+            raise RuntimeError("Interrupted face moved to another person")
     if current:
         if group_person and current.person_id == group_person:
             _note(conn, review_id, local_id, space, photo_id, current.face_id, group_person, "complete")
@@ -575,15 +585,16 @@ def _backing_off(conn, review_id: int, space: str) -> bool:
     ).fetchone() is not None
 
 
-def _queued(conn, space: str):
+def _queued(conn, space: str, run_id=None):
     rows = conn.execute("""
         SELECT q.* FROM review_queue q
         LEFT JOIN spbf_native_retry r ON r.review_id=q.item_id AND r.space=?
-        WHERE q.status='pending' AND q.kind IN ('assign','low_confidence','new_person','reassign')
+        WHERE q.status='pending' AND (CAST(? AS INTEGER) IS NULL OR q.run_id=?)
+              AND q.kind IN ('assign','low_confidence','new_person','reassign')
         ORDER BY CASE WHEN r.failures IS NULL THEN 0 ELSE 1 END,
                  COALESCE(r.retry_at, 0),
                  CASE q.kind WHEN 'new_person' THEN 0 ELSE 1 END, q.item_id
-    """, (space,)).fetchall()
+    """, (space, run_id, run_id)).fetchall()
     # Multiple runs can leave competing predictions for the same native face.
     # Do not let queue order break a tie or spend the preview budget twice.
     claims = {}
@@ -667,10 +678,16 @@ def _outlier_pools(conn, space, run):
     """Follow surviving members across reclustering, never a recycled cluster ID."""
     pools = defaultdict(set)
     clusters = defaultdict(set)
+    # Staged faces are absent from the new reference graph. Their original
+    # cluster peers can establish continuity without restoring the staged vote.
     for row in conn.execute("""
         SELECT DISTINCT c.cluster_id, m.action, m.predicted
-        FROM spbf_review_members m JOIN cluster_members c ON c.face_id=m.face_id
-        WHERE c.run_id=? AND m.space=? AND m.action LIKE 'outlier:%'
+        FROM spbf_review_members m
+        JOIN cluster_members seed ON seed.run_id=m.run_id AND seed.face_id=m.face_id
+        JOIN cluster_members peer ON peer.run_id=seed.run_id AND peer.cluster_id=seed.cluster_id
+        JOIN cluster_members c ON c.face_id=peer.face_id AND c.run_id=?
+        JOIN faces f ON f.face_id=c.face_id AND f.space=m.space
+        WHERE m.space=? AND m.action LIKE 'outlier:%'
     """, (run, space)):
         pool = (row["action"], row["predicted"])
         pools[row["cluster_id"]].add(pool)
@@ -774,10 +791,11 @@ def _route_outliers(conn, space, policy, candidates, used, *, client=None, stats
     return entries
 
 
-def process(conn, client, space: str, policy: Policy, settings=None) -> dict:
+def process(conn, client, space: str, policy: Policy, settings=None, *, run_id=None,
+            candidates=None) -> dict:
     """Process pending proposals independently by space; defer failing rows."""
     _journal(conn)
-    rows = _queued(conn, space)
+    rows = _queued(conn, space, run_id)
     stats = {"proposals": len(rows), "assigned": 0, "unknown_groups": 0,
              "skipped": 0, "failed": 0, "deferred": 0, "face_writes": 0}
     if not (policy.native_review or policy.auto_assign or policy.outlier_review):
@@ -830,6 +848,23 @@ def process(conn, client, space: str, policy: Policy, settings=None) -> dict:
                         target=group_id, excluded=predicted,
                     )
                     continue
+                if run_id is not None:
+                    # Changes since sync must never turn an existing annotation into a new one.
+                    live = foto.list_item_faces(client, space, photo_id)
+                    if any(_iou(f.bbox.as_tuple(), bbox) >= .3 or
+                           (automatic and f.person_id == person_id) for f in live):
+                        stats["skipped"] += 1
+                        continue
+                    if automatic:
+                        try:
+                            target = foto.get_person(client, space, person_id)
+                        except LookupError:
+                            stats["skipped"] += 1
+                            continue
+                        if (target.id != person_id or target.space != space or
+                                not target.name or target.name != payload.get("person_name")):
+                            stats["skipped"] += 1
+                            continue
                 # Count attempts, including failed/ambiguous writes, against the budget.
                 stats["face_writes"] += 1
                 if automatic:
@@ -846,6 +881,9 @@ def process(conn, client, space: str, policy: Policy, settings=None) -> dict:
                         face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
                         group_id = groups.reserve("assignment", _predicted_person(payload), face, client)
                     elif group_id and not _unnamed(client, space, group_id):
+                        if payload.get("continuation"):
+                            stats["skipped"] += 1
+                            break
                         if conn.execute("""
                             SELECT 1 FROM spbf_native_journal WHERE review_id=? AND local_face_id=?
                         """, (row_id, face_id)).fetchone():
@@ -876,18 +914,19 @@ def process(conn, client, space: str, policy: Policy, settings=None) -> dict:
                 break
     if (policy.write and policy.outlier_review and stats["failed"] < 3
             and stats["face_writes"] < policy.max_writes):
-        candidates = native_outliers.discover(conn, settings, space, policy.outliers)
+        if candidates is None:
+            candidates = native_outliers.discover(conn, settings, space, policy.outliers)
         _route_outliers(conn, space, policy, candidates, stats["face_writes"], client=client, stats=stats)
     return stats
 
 
-def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
+def _plan(conn, space: str, policy: Policy, run_id=None) -> dict[int, list[dict]]:
     """Each proposal's faces as `process` would treat them under policy with writes on,
     if no write failed."""
     plan: dict[int, list[dict]] = {}
     groups = ReviewGroups(conn, space, policy.max_faces_per_group)
     writes = 0
-    for row in _queued(conn, space):
+    for row in _queued(conn, space, run_id):
         mode = _mode(row, policy)
         if mode is None:
             continue
@@ -962,18 +1001,21 @@ def _summary(faces: list[dict]) -> dict:
     return {"modes": modes, "groups": list(groups.values())}
 
 
-def preview(conn, space: str, policy: Policy, settings=None) -> dict:
+def preview(conn, space: str, policy: Policy, settings=None, *, run_id=None,
+            candidates=None) -> dict:
     """Every face a run in space would write, from the local database alone.
 
     A face the switches already allow gets the outcome a run would give it with
     writes on; any other face, the outcome with every switch on.
     """
-    _journal(conn)
-    allowed = _plan(conn, space, policy)
+    if run_id is None:
+        _journal(conn)
+    allowed = _plan(conn, space, policy, run_id)
     everything = _plan(conn, space, replace(policy, native_review=True, reassign_review=True,
-                                            auto_assign=True, calibrated=True))
-    if settings is not None or policy.outlier_review:
-        candidates = native_outliers.discover(conn, settings, space, policy.outliers)
+                                            auto_assign=True, calibrated=True), run_id)
+    if candidates is not None or settings is not None or policy.outlier_review:
+        if candidates is None:
+            candidates = native_outliers.discover(conn, settings, space, policy.outliers)
         plan = allowed if policy.outlier_review else everything
         used = sum(e["outcome"] == "write" for batch in plan.values() for e in batch)
         for entry in _route_outliers(conn, space, policy, candidates, used):
@@ -1050,31 +1092,25 @@ def main(argv=None) -> int:
         if args.command == "report":
             _report(conn, settings.storage.data_dir)
             return 0
-        if args.space is None:
-            parser.error("--space is required for run/preview")
         if args.command == "calibrate-outliers":
+            if args.space is None:
+                parser.error("--space is required for calibration")
             rule = native_outliers.Thresholds.from_env()
             metrics = native_outliers.discover(conn, settings, args.space, rule, calibrate=True)
             print(json.dumps({"account": Path(settings.storage.data_dir).name, "space": args.space,
                               "thresholds": asdict(rule), "metrics": metrics}, sort_keys=True))
             return 0
-        if args.command == "preview":
-            result = preview(conn, args.space, Policy.from_env(require_calibration=False), settings)
-            path = Path(settings.storage.data_dir) / f"spbf-preview-{args.space}.json"
-            _write_json(path, result)
-            for mode, summary in result["summary"]["modes"].items():
-                LOG.info("Preview space=%s mode=%s blocked_by=%s outcomes=%s", args.space, mode,
-                         ",".join(summary["blocked_by"]) or "none", dict(summary["outcomes"]))
-            LOG.info("Wrote %d preview entries to %s", len(result["faces"]), path)
-            return 0
-        policy = Policy.from_env()
-        if not (policy.native_review or policy.auto_assign or policy.outlier_review):
-            LOG.info("Native writes are disabled")
-            return 0
-        with SynoClient(settings, conn) as client:
-            stats = process(conn, client, args.space, policy, settings)
-        print(json.dumps({"space": args.space, **stats}, sort_keys=True))
-        return 1 if stats["failed"] else 0
+        from synopticon.native_pipeline import invoke
+
+        policy = Policy.from_env(require_calibration=args.command == "run")
+        spaces = [args.space] if args.space else settings.nas.spaces
+        if not set(spaces).issubset(settings.nas.spaces):
+            parser.error("space is not configured for this account")
+        if args.command == "run" and policy.write and (
+                policy.native_review or policy.auto_assign or policy.outlier_review):
+            with SynoClient(settings, conn) as client:
+                return invoke(conn, settings, spaces, policy, client)
+        return invoke(conn, settings, spaces, policy, persist=args.command == "run")
     finally:
         conn.close()
 

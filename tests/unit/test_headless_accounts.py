@@ -181,7 +181,7 @@ def test_failures_do_not_skip_other_accounts_or_spaces(tmp_path, monkeypatch):
 
     def run(cmd, env, check):
         calls.append(cmd[2:])
-        return SimpleNamespace(returncode=int(cmd[-1] == "personal"))
+        return SimpleNamespace(returncode=int(cmd[-1] == "run"))
 
     monkeypatch.setattr(headless, "account_environment", environment)
     monkeypatch.setattr(headless.subprocess, "run", run)
@@ -189,8 +189,9 @@ def test_failures_do_not_skip_other_accounts_or_spaces(tmp_path, monkeypatch):
                 {"id": "ok", "spaces": ["personal", "shared"]}]
     with pytest.raises(RuntimeError, match="broken, ok"):
         headless.run_pipeline(accounts, data_root=tmp_path, extract_limit=0)
-    assert calls[-3:] == [
-        ["synopticon.native_review", "run", "--space", "personal"],
-        ["synopticon.native_review", "run", "--space", "shared"],
+    assert calls == [
+        ["synopticon", "sync"],
+        ["synopticon", "extract"],
+        ["synopticon.native_review", "run"],
         ["synopticon.native_review", "report"],
     ]

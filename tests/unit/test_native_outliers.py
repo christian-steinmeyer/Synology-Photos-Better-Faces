@@ -20,13 +20,13 @@ def library(monkeypatch):
         CREATE TABLE persons(space, id, name, deleted);
         CREATE TABLE syno_faces(space, syno_face_id, photo_id, person_id, x1, y1, x2, y2);
         CREATE TABLE person_photos(space, photo_id, person_id);
-        CREATE TABLE cluster_runs(run_id);
+        CREATE TABLE cluster_runs(run_id, params_json DEFAULT '{}');
         CREATE TABLE clusters(run_id, cluster_id, size, cohesion, map_space, mapped_person_id);
         CREATE TABLE cluster_members(run_id, cluster_id, face_id);
-        CREATE TABLE review_queue(item_id, kind, payload_json, status);
+        CREATE TABLE review_queue(item_id, kind, payload_json, status, run_id);
         CREATE TABLE audit_log(id INTEGER PRIMARY KEY, ts, action, api,
                                params_json, response_json, success, review_item_id);
-        INSERT INTO cluster_runs VALUES (1), (2);
+        INSERT INTO cluster_runs(run_id) VALUES (1), (2);
         INSERT INTO clusters VALUES (2,0,4,.85,NULL,NULL), (2,1,20,.85,'personal',7);
     """)
     photos, people, calls = {}, {}, []
@@ -85,11 +85,11 @@ def library(monkeypatch):
     "DELETE FROM cluster_members WHERE face_id=14",
     "UPDATE clusters SET cohesion=.1",
     "UPDATE clusters SET map_space='personal', mapped_person_id=7",
-    "INSERT INTO cluster_runs VALUES (3)",
+    "INSERT INTO cluster_runs(run_id) VALUES (3)",
     "DELETE FROM syno_faces WHERE photo_id<=2",
     "UPDATE embeddings SET vec=(SELECT vec FROM embeddings WHERE face_id=3)",
     "DELETE FROM syno_faces WHERE photo_id>10",
-    """INSERT INTO review_queue SELECT face_id,'reassign',
+    """INSERT INTO review_queue(item_id,kind,payload_json,status) SELECT face_id,'reassign',
        json_object('space',space,'face_id',face_id),'pending' FROM faces""",
 ])
 def test_each_veto(library, sql):
@@ -156,11 +156,12 @@ def test_reclustering_tracks_members_not_cluster_numbers(library):
     lib.run(max_writes=1)
     group = lib.photos["personal", 1].person_id
     lib.conn.executescript("""
-        INSERT INTO cluster_runs VALUES (3);
+        INSERT INTO cluster_runs(run_id) VALUES (3);
         INSERT INTO clusters SELECT 3,cluster_id+10,size,cohesion,map_space,mapped_person_id
             FROM clusters WHERE run_id=2;
         INSERT INTO cluster_members SELECT 3,cluster_id+10,face_id
-            FROM cluster_members WHERE run_id=2;
+            FROM cluster_members WHERE run_id=2 AND face_id<>1;
+        UPDATE clusters SET size=3 WHERE run_id=3 AND cluster_id=10;
     """)
     assert lib.run()["face_writes"] == 1
     assert lib.calls[-1]["target_id"] == group
