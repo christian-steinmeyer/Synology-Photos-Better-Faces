@@ -1,0 +1,515 @@
+"""Integration coverage for one headless invocation against a migrated account DB."""
+
+import json
+import struct
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from synopticon import native_pipeline as pipeline
+from synopticon import native_review as review
+
+SPACE = "personal"
+BOX = (0.1, 0.1, 0.3, 0.3)
+
+
+@pytest.fixture
+def account(db_helpers, tmp_settings, monkeypatch):
+    h = db_helpers
+    photos = {}
+    events = []
+    for pid, name in [(10, "Alice"), (20, "Bob")]:
+        h.insert_person(SPACE, pid, name)
+    # Face 5 is on Bob but looks like Alice. Face 7 is genuinely new.
+    for fid in range(1, 8):
+        h.insert_photo(SPACE, fid)
+        h.insert_face(SPACE, fid, 100, 100, 200, 200)
+        h.insert_embedding(fid, "arcface", [0.0, 1.0] if fid == 6 else [1.0, 0.0])
+        if fid == 7:
+            continue
+        pid = 10 if fid <= 4 else 20
+        h.insert_syno_face(SPACE, fid + 100, fid, pid, BOX)
+        h.insert_person_photo(SPACE, pid, fid)
+        photos[fid] = SimpleNamespace(
+            face_id=fid + 100,
+            person_id=pid,
+            name="Alice" if pid == 10 else "Bob",
+            bbox=SimpleNamespace(as_tuple=lambda: BOX),
+        )
+    h.conn.execute("UPDATE faces SET det_score=.99")
+    h.commit()
+
+    def faces(client, space, photo):
+        events.append(("read", photo))
+        return [photos[photo]] if photo in photos else []
+
+    def person(client, space, pid):
+        return SimpleNamespace(
+            id=pid,
+            space=space,
+            name={10: "Alice", 20: "Bob"}.get(pid, ""),
+            item_count=20,
+        )
+
+    monkeypatch.setattr(pipeline.foto, "list_item_faces", faces)
+    monkeypatch.setattr(pipeline.foto, "get_person", person)
+
+    class Client:
+        def api_name(self, space, suffix):
+            return space
+
+        def version_for(self, api, version):
+            return version
+
+        def call(self, api, method, **kwargs):
+            if method == "separate":
+                photo = kwargs["face_id"][0] - 100
+                assert photos[photo].person_id == 20
+                events.append(("move", photo))
+                photos[photo].person_id, photos[photo].name = 99, ""
+            else:
+                assert method == "add_face"
+                photo = kwargs["id_item"]
+                assert photo not in photos
+                events.append(("add", photo))
+                photos[photo] = SimpleNamespace(
+                    face_id=photo + 100,
+                    person_id=kwargs["face"][0]["person_id"],
+                    name="Alice",
+                    bbox=SimpleNamespace(as_tuple=lambda: BOX),
+                )
+            return {}
+
+    def run(live=True, **kwargs):
+        options = {
+            "write": live,
+            "native_review": True,
+            "reassign_review": True,
+            "auto_assign": True,
+            "calibrated": True,
+        }
+        options.update(kwargs)
+        return pipeline.invoke(
+            h.conn,
+            tmp_settings,
+            [SPACE],
+            review.Policy(**options),
+            Client() if live else None,
+        )
+
+    def plan():
+        return json.loads(
+            (tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text()
+        )
+
+    def queue(fid, target, status="pending", confidence=0.11):
+        payload = {"face_id": fid, "person_id": target, "space": SPACE, "photo_id": fid}
+        h.conn.execute(
+            """
+            INSERT INTO review_queue(kind,payload_json,status,created_at,confidence)
+            VALUES ('assign',?,?,1,?)
+        """,
+            (json.dumps(payload), status, confidence),
+        )
+        h.commit()
+
+    return SimpleNamespace(
+        conn=h.conn, run=run, plan=plan, events=events, photos=photos, queue=queue
+    )
+
+
+def test_cleanup_refresh_then_fresh_assignment(account):
+    a = account
+    a.queue(5, 10, confidence=1.0)
+    a.queue(7, 20, confidence=1.0)
+    a.queue(7, 10)
+    assert a.run() == 0
+    assert [e for e in a.events if e[0] != "read"] == [("move", 5), ("add", 7)]
+    assert a.events.count(("read", 5)) == 3
+    assert a.photos[7].person_id == 10
+    assert a.conn.execute("SELECT person_id FROM syno_faces WHERE photo_id=5").fetchone()[0] == 99
+    assert (
+        a.conn.execute("SELECT person_id FROM person_photos WHERE photo_id=5").fetchone()[0] == 99
+    )
+    rows = a.conn.execute("SELECT status,confidence FROM review_queue ORDER BY item_id").fetchall()
+    assert [r["status"] for r in rows] == [
+        "superseded",
+        "superseded",
+        "applied",
+        "applied",
+    ]
+    assert rows[2]["confidence"] == pytest.approx(1)
+    a.events.clear()
+    assert a.run() == 0
+    assert not a.events
+
+
+def test_preview_is_rollback_only_and_shares_budget(account):
+    a = account
+    a.queue(7, 20)
+    assert a.run(live=False, max_writes=1) == 0
+    assert [(e["local_face_id"], e["outcome"]) for e in a.plan()["faces"]] == [
+        (5, "write"),
+        (7, "write_budget"),
+    ]
+    assert not a.events
+    assert a.conn.execute("SELECT COUNT(*) FROM cluster_runs").fetchone()[0] == 0
+    assert a.conn.execute("SELECT status FROM review_queue").fetchone()[0] == "pending"
+    assert a.run(max_writes=1) == 0
+    assert 7 not in a.photos
+
+
+def test_hidden_claim_stays_hidden(account):
+    account.queue(7, 10, "hidden")
+    assert account.run() == 0
+    assert 7 not in account.photos
+    assert (
+        account.conn.execute("SELECT status FROM review_queue WHERE item_id=1").fetchone()[0]
+        == "hidden"
+    )
+
+
+@pytest.mark.parametrize("reason", ["disabled", "renamed", "failed", "deferred"])
+def test_disputed_face_never_votes_or_becomes_new(account, monkeypatch, reason):
+    a = account
+    if reason == "renamed":
+        a.photos[5].name = "Edited"
+    if reason == "failed":
+        monkeypatch.setattr(review, "_separate_unnamed", lambda *args, **kw: 1 / 0)
+    if reason == "deferred":
+        a.conn.execute("UPDATE faces SET det_score=.85 WHERE face_id=5")
+        a.conn.commit()
+    assert a.run(reassign_review=reason != "disabled") == int(reason == "failed")
+    assert a.photos[5].person_id == 20
+    assert a.photos[7].person_id == 10
+    assert not a.conn.execute("""
+        SELECT 1 FROM cluster_members WHERE face_id=5 AND run_id=(SELECT MAX(run_id) FROM cluster_runs)
+    """).fetchone()
+
+
+def test_weak_and_photo_only_labels_are_not_references(account):
+    a = account
+    a.conn.execute("DELETE FROM syno_faces WHERE photo_id=1")
+    a.conn.execute("UPDATE faces SET det_score=.01 WHERE face_id IN (2,3,4)")
+    a.conn.commit()
+    a.run(live=False)
+    assert not any(e["mode"] == "auto_assign" for e in a.plan()["faces"])
+
+
+def test_current_target_and_detection_threshold_override_saved_confidence(account, tmp_settings):
+    account.queue(7, 10, confidence=1.0)
+    tmp_settings.detection.scrfd_score = 0.98
+    account.conn.execute("UPDATE faces SET det_score=.97 WHERE face_id=7")
+    account.conn.commit()
+    assert account.run() == 0
+    assert 7 not in account.photos
+    assert (
+        account.conn.execute("SELECT status FROM review_queue WHERE item_id=1").fetchone()[0]
+        == "superseded"
+    )
+
+
+def test_live_target_rename_blocks_direct_assignment(account, monkeypatch):
+    original = pipeline.foto.get_person
+
+    def renamed(client, space, pid):
+        person = original(client, space, pid)
+        if pid == 10:
+            person.name = "Renamed"
+        return person
+
+    monkeypatch.setattr(pipeline.foto, "get_person", renamed)
+    assert account.run() == 0
+    assert 7 not in account.photos
+
+
+def test_dry_cycle_persists_local_results_without_changing_tags(account, tmp_settings):
+    a = account
+    a.queue(7, 20)
+    policy = review.Policy(
+        native_review=True, reassign_review=True, auto_assign=True, calibrated=True
+    )
+    assert pipeline.invoke(a.conn, tmp_settings, [SPACE], policy, persist=True) == 0
+    assert not a.events
+    assert (
+        a.conn.execute("SELECT person_id FROM person_photos WHERE photo_id=5").fetchone()[0] == 20
+    )
+    assert (
+        a.conn.execute("SELECT status FROM review_queue WHERE item_id=1").fetchone()[0]
+        == "superseded"
+    )
+    assert (
+        a.conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0]
+        == 2
+    )
+    assert a.run() == 0
+    assert a.photos[7].person_id == 10
+
+
+def test_interrupted_refresh_quarantines_photo(account, db_helpers, monkeypatch):
+    h = db_helpers
+    fid = h.insert_face(SPACE, 5, 600, 600, 200, 200)
+    h.insert_embedding(fid, "arcface", [1.0, 0.0])
+    h.conn.execute("UPDATE faces SET det_score=.99")
+    h.commit()
+
+    def failed(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(pipeline, "_refresh", failed)
+    assert account.run() == 1
+    assert account.photos[7].person_id == 10
+    assert not h.conn.execute(
+        """
+        SELECT 1 FROM cluster_members WHERE face_id=? AND run_id=(SELECT MAX(run_id) FROM cluster_runs)
+    """,
+        (fid,),
+    ).fetchone()
+
+
+def test_outlier_only_path_with_no_replacement(account, tmp_settings):
+    # The second source has one dissimilar sibling and no credible replacement.
+    tmp_settings.crossref.min_labeled = 8
+    tmp_settings.crossref.nearest_person_sim = 1.0
+    rule = replace(review.Policy().outliers, retain=1)
+    assert (
+        account.run(native_review=False, auto_assign=False, outlier_review=True, outliers=rule) == 0
+    )
+    assert account.photos[5].person_id == 99
+    assert account.plan()["faces"][0]["mode"] == "outlier_review"
+    assert 7 not in account.photos
+
+
+def test_stale_synced_boxes_cannot_supply_votes(account):
+    account.conn.execute("UPDATE photos SET synced_at=synced_at+1000 WHERE id<7")
+    account.conn.commit()
+    assert account.run() == 0
+    assert not account.events
+
+
+def test_hidden_dispute_cannot_return_as_outlier(account, tmp_settings):
+    tmp_settings.crossref.min_labeled = 8
+    tmp_settings.crossref.nearest_person_sim = 1.0
+    account.queue(5, 10, "hidden")
+    account.conn.execute("UPDATE review_queue SET kind='reassign'")
+    account.conn.commit()
+    assert (
+        account.run(outlier_review=True, outliers=replace(review.Policy().outliers, retain=1)) == 0
+    )
+    assert not account.events
+
+
+def test_staged_outlier_remains_in_calibration_partition_only(account, tmp_settings):
+    from synopticon import native_outliers
+
+    tmp_settings.crossref.min_labeled = 8
+    tmp_settings.crossref.nearest_person_sim = 1.0
+    rule = replace(review.Policy().outliers, retain=1)
+    policy = review.Policy(outlier_review=True, outliers=rule)
+    pipeline.invoke(account.conn, tmp_settings, [SPACE], policy, persist=True)
+    latest = account.conn.execute("SELECT MAX(run_id) FROM cluster_runs").fetchone()[0]
+    assert not account.conn.execute(
+        "SELECT 1 FROM cluster_members WHERE run_id=? AND face_id=5", (latest,)
+    ).fetchone()
+    metrics = native_outliers.discover(account.conn, tmp_settings, SPACE, rule, calibrate=True)
+    assert metrics["random"]["correct"] == 6
+    assert metrics["random"]["correct_moved"] == 1
+
+
+@pytest.fixture
+def partial_group(db_helpers, tmp_settings, monkeypatch):
+    h = db_helpers
+    tmp_settings.crossref.new_person_min_faces = 3
+    tmp_settings.crossref.new_person_min_photos = 3
+    for photo in range(1, 4):
+        h.insert_photo(SPACE, photo)
+        fid = h.insert_face(SPACE, photo, 100, 100, 200, 200)
+        h.insert_embedding(fid, "arcface", [1.0, 0.0])
+    h.conn.execute("UPDATE faces SET det_score=.99")
+    h.commit()
+    photos, calls = {}, []
+    group = SimpleNamespace(id=90, space=SPACE, name="")
+    monkeypatch.setattr(review, "_staging_person", lambda *args: 77)
+    monkeypatch.setattr(
+        review.foto, "list_item_faces", lambda c, s, p: [photos[p]] if p in photos else []
+    )
+    monkeypatch.setattr(review.foto, "get_person", lambda c, s, p: group)
+
+    class Client:
+        interrupt = False
+
+        def api_name(self, space, suffix):
+            return space
+
+        def version_for(self, api, version):
+            return version
+
+        def call(self, api, method, **kwargs):
+            if method == "add_face":
+                photo = kwargs["id_item"]
+                pid = kwargs["face"][0]["person_id"]
+                calls.append(("add", photo, pid))
+                assert photo not in photos
+                photos[photo] = SimpleNamespace(
+                    face_id=photo + 100,
+                    person_id=pid,
+                    name="Staging" if pid == 77 else "",
+                    bbox=SimpleNamespace(as_tuple=lambda: BOX),
+                )
+            else:
+                assert method == "separate"
+                photo = kwargs["face_id"][0] - 100
+                calls.append(("separate", photo))
+                if self.interrupt:
+                    raise TimeoutError
+                photos[photo].person_id, photos[photo].name = 90, ""
+            return {}
+
+    client = Client()
+
+    def run(live=True, enabled=True):
+        policy = review.Policy(native_review=enabled, write=live, max_writes=1)
+        return pipeline.invoke(h.conn, tmp_settings, [SPACE], policy, client if live else None)
+
+    def plan():
+        return json.loads(
+            (tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text()
+        )["faces"]
+
+    return SimpleNamespace(
+        conn=h.conn, photos=photos, calls=calls, client=client, group=group, run=run, plan=plan
+    )
+
+
+def test_partial_cluster_reuses_original_group_through_singleton(partial_group):
+    a = partial_group
+    assert a.run() == 0
+    rid = a.plan()[0]["review_id"]
+    assert a.run(live=False) == 0
+    assert a.plan()[0]["target"] == {"group_id": 90}
+    assert a.run() == a.run() == a.run() == 0
+    assert a.calls == [("add", 1, 77), ("separate", 1), ("add", 2, 90), ("add", 3, 90)]
+    assert [tuple(r) for r in a.conn.execute("SELECT item_id,status FROM review_queue")] == [
+        (rid, "applied")
+    ]
+
+
+@pytest.mark.parametrize("state", ["intent", "added", "separating"])
+def test_failed_separation_recovered_without_another_add(partial_group, state):
+    a = partial_group
+    a.client.interrupt = True
+    assert a.run() == 1
+    assert a.run() == 0
+    assert a.plan()[0]["outcome"] == "retry_backoff"
+    a.conn.execute(
+        "UPDATE spbf_native_journal SET state=?, syno_face_id=?",
+        (state, None if state == "intent" else 101),
+    )
+    a.conn.execute("DELETE FROM spbf_native_retry")
+    a.conn.commit()
+    a.client.interrupt = False
+    assert a.run(enabled=False) == a.run(live=False) == 0
+    assert a.plan()[0]["recovery"]
+    assert a.calls == [("add", 1, 77), ("separate", 1)]
+    assert a.run() == 0
+    assert a.calls[-1] == ("separate", 1)
+    assert a.photos[1].person_id == 90
+    assert a.conn.execute("SELECT state FROM spbf_native_journal").fetchone()[0] == "complete"
+    assert not a.conn.execute(
+        "SELECT * FROM cluster_members WHERE face_id=1 AND run_id=(SELECT MAX(run_id) FROM cluster_runs)"
+    ).fetchone()
+    assert a.run() == 0
+    assert a.calls[-1] == ("add", 2, 90)
+
+
+@pytest.mark.parametrize("edit", ["missing", "replaced", "moved"])
+def test_interrupted_add_respects_later_edits(partial_group, edit):
+    a = partial_group
+    a.client.interrupt = True
+    assert a.run() == 1
+    a.conn.execute("DELETE FROM spbf_native_retry")
+    a.conn.commit()
+    if edit == "missing":
+        del a.photos[1]
+    elif edit == "replaced":
+        a.photos[1].face_id = 999
+    else:
+        a.photos[1].person_id = 88
+    assert a.run() == 1
+    assert len(a.calls) == 2
+
+
+def test_partial_cluster_does_not_replace_named_destination(partial_group):
+    a = partial_group
+    assert a.run() == 0
+    a.group.name = "Human edit"
+    assert a.run() == 0
+    assert len(a.calls) == 2
+
+
+def test_changed_embedding_blocks_partial_group_reuse(partial_group):
+    a = partial_group
+    assert a.run() == 0
+    a.conn.execute("UPDATE embeddings SET vec=? WHERE face_id=1", (struct.pack("ff", 0.0, 1.0),))
+    a.conn.commit()
+    assert a.run() == 0
+    assert len(a.calls) == 2
+
+
+def test_recovery_after_lost_separation_response_is_read_only(partial_group):
+    a = partial_group
+    a.client.interrupt = True
+    assert a.run() == 1
+    a.photos[1].person_id, a.photos[1].name = 90, ""
+    a.conn.execute("DELETE FROM spbf_native_retry")
+    a.conn.commit()
+    assert a.run() == 0
+    assert len(a.calls) == 2
+    assert a.run() == 0
+    assert a.calls[-1] == ("add", 2, 90)
+
+
+def test_staging_lookup_failure_revalidates_and_retries(account, monkeypatch):
+    a = account
+    options = {"auto_assign": False, "reassign_review": False}
+
+    def unavailable(*args):
+        raise TimeoutError("staging lookup")
+
+    monkeypatch.setattr(review, "_staging_person", unavailable)
+    assert a.run(**options) == 1
+    rid = a.conn.execute("SELECT review_id FROM spbf_review_members WHERE face_id=7").fetchone()[0]
+    assert not a.conn.execute("SELECT 1 FROM spbf_native_journal").fetchone()
+    monkeypatch.setattr(review, "_staging_person", lambda *args: 20)
+    assert a.run(live=False, **options) == 0
+    assert any(e["review_id"] == rid and e["outcome"] == "retry_backoff" for e in a.plan()["faces"])
+    assert a.conn.execute("SELECT 1 FROM spbf_review_members WHERE face_id=7").fetchone()
+    assert a.run(**options) == 0
+    assert 7 not in a.photos
+    assert (
+        a.conn.execute("SELECT status FROM review_queue WHERE item_id=?", (rid,)).fetchone()[0]
+        == "pending"
+    )
+    a.conn.execute("UPDATE spbf_native_retry SET retry_at=0")
+    a.conn.commit()
+    assert a.run(**options) == 0
+    assert a.run(**options) == 0
+    assert [e for e in a.events if e[0] != "read"] == [("add", 7), ("move", 7)]
+    assert (
+        a.conn.execute("SELECT status FROM review_queue WHERE item_id=?", (rid,)).fetchone()[0]
+        == "applied"
+    )
+    assert not a.conn.execute("SELECT 1 FROM spbf_native_retry").fetchone()
+
+
+def test_unwritten_assignment_drops_stale_destination_but_preserves_intent(account):
+    conn = account.conn
+    review._journal(conn)
+    for rid, fid, space in [(1, 1, SPACE), (2, 2, SPACE), (3, 3, "shared")]:
+        groups = review.ReviewGroups(conn, space, 10)
+        groups.record("assignment", 10, review.ReviewFace(rid, fid, fid, None), 90)
+    review._note(conn, 2, 2, SPACE, 2, None, 90, "intent")
+    pipeline._release_unwritten_assignments(conn, [SPACE])
+    for table in ("spbf_native_groups", "spbf_review_members"):
+        assert {r[0] for r in conn.execute(f"SELECT review_id FROM {table}")} == {2, 3}
