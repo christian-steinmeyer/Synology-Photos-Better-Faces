@@ -94,6 +94,36 @@ Even with auto assignment enabled, the prediction only guides grouping.
 The same limits and compatibility checks above apply in a separate pool.
 An uncertain move is journaled and never replayed automatically.
 
+### Outliers without a replacement identity
+
+With both `SPBF_WRITE_ENABLED=true` and `SPBF_OUTLIER_REVIEW_ENABLED=true`,
+the headless writer can remove a label from an existing face and move it
+to Who’s this? Outlier review defaults to off and works independently of
+automatic assignment and the other review switches.
+
+A candidate must match a native face on a listed, named person. Its latest
+cluster must meet `[crossref] min_cohesion` and must not map to that person.
+A face covered by a `reassign` proposal stays out of this path.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `SPBF_OUTLIER_MIN_DETECTION` | 0.95 | Minimum detection score |
+| `SPBF_OUTLIER_MIN_CLUSTER_SIZE` | 3 | Minimum cluster membership |
+| `SPBF_OUTLIER_MAX_SIMILARITY` | 0.20 | Exclusive ceiling on mean cosine similarity to the person's other matched faces |
+| `SPBF_OUTLIER_MIN_REMAINING` | 10 | Minimum matched faces retained on the source person |
+
+The writer checks the live person, name, face ID, box and remaining item count.
+It moves the original face directly into an unnamed group without staging or
+adding an annotation. Compatible members of a cluster share one group per
+account and space. A full, renamed or incompatible group blocks further moves.
+Queued proposals use the shared write budget first.
+
+`calibrate-outliers` scores the thresholds offline for each account and space.
+It simulates random and lookalike errors on 5% of eligible native tags and
+reports how many corrupted and unchanged tags the rule selects. Unchanged
+tags are treated as correct. Counts exclude live checks and write limits.
+The command leaves labels and settings unchanged.
+
 ### Preview
 
 `preview` lists every face a run would write, before any switch is on.
@@ -101,15 +131,15 @@ It reads only each account's database: no NAS session, no switch and no calibrat
 It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 
 - its proposal, photo and local face;
-- `mode`: `auto_assign`, `unnamed_group` or `reassign_review`;
-- `source` gives the original person and native face IDs for a disagreement;
+- `mode`: `auto_assign`, `unnamed_group`, `reassign_review` or `outlier_review`;
+- `source` gives the original person and native face IDs for a disagreement or outlier;
 - `target`: a person, an existing unnamed group,
   or `new_group` (later proposals joining a planned group include
   `seed_review_id`). Existing targets are provisional until checked live;
 - `confidence` and whether it reaches SPBF_MIN_SIMILARITY (`auto_assign_eligible`);
 - `blocked_by`: the switches still off for its mode;
 - `outcome`: `write`, or why a run would not write it:
-  `write_budget`, `group_limit`, `retry_backoff`, `no_surviving_face` or `error`.
+  `write_budget`, `group_limit`, `group_limit_or_conflict`, `retry_backoff`, `no_surviving_face` or `error`.
 
 Outcomes assume the `blocked_by` switches are on and that no write fails.
 The summary counts outcomes per mode, which is also logged, and per unnamed group.

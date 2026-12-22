@@ -1,0 +1,147 @@
+"""Offline selection and corruption scoring for headless outlier review."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import json
+import os
+
+import numpy as np
+
+from .cluster import crossref, graph
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    detection: float = .95
+    cluster_size: int = 3
+    similarity: float = .20
+    retain: int = 10
+
+    @classmethod
+    def from_env(cls):
+        rule = cls(float(os.getenv("SPBF_OUTLIER_MIN_DETECTION", cls.detection)),
+                   int(os.getenv("SPBF_OUTLIER_MIN_CLUSTER_SIZE", cls.cluster_size)),
+                   float(os.getenv("SPBF_OUTLIER_MAX_SIMILARITY", cls.similarity)),
+                   int(os.getenv("SPBF_OUTLIER_MIN_REMAINING", cls.retain)))
+        if not (0 <= rule.detection <= 1 and -1 <= rule.similarity <= 1
+                and rule.cluster_size >= 2 and rule.retain >= 1):
+            raise ValueError("Invalid outlier review thresholds")
+        return rule
+
+
+@dataclass(frozen=True)
+class Outlier:
+    run: int
+    cluster: int
+    fid: int
+    native: int
+    source: int
+    name: str
+    similarity: float
+
+
+def _select(run, space, rule, cohesion, ids, vectors, labels, native, names, scores,
+            clusters, excluded):
+    # Only native face matches count toward the retained population. Compute
+    # leave-one-out means with one vector sum per person.
+    positions = defaultdict(list)
+    for i, fid in enumerate(ids.tolist()):
+        key = labels.get(fid)
+        if fid in native and key in names and key[0] == space:
+            positions[key].append(i)
+    candidates = []
+    remaining = Counter()
+    for key, indices in positions.items():
+        remaining[key] = len(indices)
+        if len(indices) <= rule.retain:
+            continue
+        total = vectors[indices].sum(axis=0, dtype=np.float64)
+        for i in indices:
+            fid = int(ids[i])
+            if fid in excluded or fid not in clusters:
+                continue
+            cid, size, tightness, mapped = clusters[fid]
+            if (size < rule.cluster_size or tightness is None or not tightness >= cohesion
+                    or mapped == key or not rule.detection <= (scores.get(fid) or 0) <= 1):
+                continue
+            similarity = float(vectors[i] @ (total - vectors[i])) / (len(indices) - 1)
+            if similarity < rule.similarity:
+                candidates.append(Outlier(run, cid, fid, native[fid], key[1], names[key], similarity))
+    for item in sorted(candidates, key=lambda x: (x.similarity, x.fid)):
+        key = (space, item.source)
+        if remaining[key] > rule.retain:
+            remaining[key] -= 1
+            yield item
+
+
+def discover(conn, settings, space, rule, *, calibrate=False):
+    if settings is None:
+        from .config import load_settings
+        settings = load_settings()
+    run = conn.execute("SELECT MAX(run_id) FROM cluster_runs").fetchone()[0]
+    if run is None:
+        return {} if calibrate else []
+    clusters = {}
+    for r in conn.execute("""
+        SELECT m.face_id, c.cluster_id, c.size, c.cohesion, c.map_space, c.mapped_person_id
+        FROM cluster_members m JOIN clusters c USING (run_id, cluster_id)
+        WHERE m.run_id=?
+    """, (run,)):
+        clusters[r["face_id"]] = (r["cluster_id"], r["size"], r["cohesion"],
+                                   (r["map_space"], r["mapped_person_id"]))
+    ids, vectors = graph.load_fused(conn, settings)
+    valid = np.isclose(np.einsum("ij,ij->i", vectors, vectors), 1.0, atol=1e-5)
+    if not valid.all():
+        ids, vectors = ids[valid], vectors[valid]
+    # Missing members invalidate the saved cohesion after re-extraction.
+    surviving = Counter(clusters[f][0] for f in ids if f in clusters)
+    clusters = {fid: info for fid, info in clusters.items() if surviving[info[0]] == info[1]}
+    labels, native = crossref.label_faces_with_ids(conn, settings)
+    names = {(r["space"], r["id"]): r["name"] for r in conn.execute(
+        "SELECT space, id, name FROM persons WHERE deleted=0 AND TRIM(name)<>''")}
+    scores = {r["face_id"]: r["det_score"] for r in conn.execute(
+        "SELECT face_id, det_score FROM faces WHERE space=?", (space,))}
+
+    def select(tags, mapping, covered):
+        return list(_select(run, space, rule, settings.crossref.min_cohesion, ids, vectors,
+                            tags, native, names, scores, mapping, covered))
+
+    if not calibrate:
+        covered = set()
+        covered_native = set()
+        for row in conn.execute("SELECT payload_json FROM review_queue WHERE kind='reassign'"):
+            payload = json.loads(row["payload_json"])
+            if payload.get("space") == space:
+                covered.add(payload.get("face_id"))
+                covered_native.add(payload.get("syno_face_id"))
+        covered.update(fid for fid, sid in native.items() if sid in covered_native)
+        return select(labels, clusters, covered)
+
+    from .eval.corruption import MODES, _photos_after, corrupt
+
+    # Hold the embedding partition fixed, but recompute mappings and competing
+    # reassignments after injecting errors so clean labels cannot leak through.
+    known = crossref.load_known_persons(conn)
+    meta = crossref._load_face_meta(conn)
+    photos = crossref._load_person_photos(conn)
+    partition = np.array([clusters.get(int(f), (-1,))[0] for f in ids])
+    pool = [int(f) for f in ids if f in native and f in clusters
+            and labels.get(f) in names and labels[f][0] == space]
+    if not pool:
+        return {mode: dict(corrupted=0, corrupted_moved=0, correct=0, correct_moved=0)
+                for mode in MODES}
+    metrics = {}
+    for mode in MODES:
+        changed = corrupt(labels, pool, ids, vectors, known, .05, 42, mode)
+        tags = {**labels, **changed}
+        result = crossref._crossref_core(
+            ids, vectors, partition, tags, settings, meta,
+            _photos_after(photos, labels, changed, meta), syno_face_ids=native,
+            known_persons=known,
+        )
+        mapping = {int(ids[i]): (cid, len(c.members), c.cohesion, c.mapped_person)
+                   for cid, c in result.clusters.items() for i in c.members}
+        moved = select(tags, mapping, {p["payload"]["face_id"] for p in result.reassigns})
+        hits = sum(item.fid in changed for item in moved)
+        metrics[mode] = dict(corrupted=len(changed), corrupted_moved=hits,
+                             correct=len(pool)-len(changed), correct_moved=len(moved)-hits)
+    return metrics

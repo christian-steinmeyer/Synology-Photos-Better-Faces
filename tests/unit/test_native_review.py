@@ -348,6 +348,7 @@ def _preview_queue(monkeypatch):
     import json
     from synopticon import native_review as nr
     conn = _queue_db()
+    conn.execute("CREATE TABLE cluster_runs(run_id INTEGER)")
     for row in [(1, "new_person", {"face_ids": [11, 12, 13]}, None),
                 (2, "assign", {"face_id": 21, "space": "personal", "person_id": 42}, .95),
                 (3, "low_confidence", {"face_id": 31, "space": "personal", "person_id": 43}, .5),
