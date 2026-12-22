@@ -976,6 +976,14 @@ def run_clustering(conn: Connection, settings: Settings) -> int:
         one_per_photo=False,
     )
 
+    return persist_clustering(conn, settings, result)
+
+
+def persist_clustering(conn: Connection, settings: Settings, result: ClusterResult,
+                       *, commit: bool = True) -> int:
+    """Persist a computed partition and its proposals with normal queue deduplication."""
+    emitter = get_emitter()
+    face_ids = result.face_ids
     emitter.phase("cluster.persist")
     names = _load_person_names(conn)
 
@@ -1105,7 +1113,8 @@ def run_clustering(conn: Connection, settings: Settings) -> int:
     queue_inserts = conn.execute(
         "SELECT COUNT(*) FROM review_queue WHERE run_id = ?", (run_id,)
     ).fetchone()[0]
-    conn.commit()
+    if commit:
+        conn.commit()
     emitter.log(
         "info",
         f"cluster run {run_id}: {len(result.clusters)} cluster(s) stored, "

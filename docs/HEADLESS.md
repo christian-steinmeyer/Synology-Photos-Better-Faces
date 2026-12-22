@@ -41,6 +41,24 @@ them to your Disk Station and other running services.
   per space per cycle; `0` processes all pending photos. It does not impose a
   limit on clustering memory or the size of the metadata synchronization.
 
+## One headless cycle
+
+After sync and extraction, the writer uses the current embeddings and settings
+to check existing labels across the account. It processes identity disagreements
+and outliers before matching new detections. Cleanup and new annotations share
+one write budget per space. Each space retains its own people and groups.
+
+Only a unique matching native box on a listed, named person can supply a label.
+Photo-only tags, ambiguous boxes, YOLO-only detections and scores below the
+higher of 0.50 and the configured SCRFD threshold are excluded. A weak score
+does not authorize deletion. The headless cycle never deletes an annotation.
+
+The writer refreshes affected photos and removes disputed and staged faces
+from the matching graph, even if cleanup was skipped or failed. It reuses the
+neighbor search without another photo scan. Only freshly computed proposals
+can run. Superseded pending suggestions no longer block a new match. Revalidated
+claims retain their retry history, and hidden decisions still suppress proposals.
+
 ## Native Who's this? integration
 
 By default SPBF_WRITE_ENABLED=false. Native review requires both SPBF_WRITE_ENABLED=true and SPBF_NATIVE_REVIEW_ENABLED=true. For new annotations, the first face in an unnamed cluster is temporarily added to an existing staging person and separated with an empty name to create a native unnamed People group. Remaining faces are added directly to that new group. A pre-existing unnamed person is automatically selected as staging if available. Otherwise add staging_person_ids to the relevant SPBF_ACCOUNTS_JSON entry, e.g. `"staging_person_ids":{"personal":12345}`.
@@ -116,7 +134,7 @@ The writer checks the live person, name, face ID, box and remaining item count.
 It moves the original face directly into an unnamed group without staging or
 adding an annotation. Compatible members of a cluster share one group per
 account and space. A full, renamed or incompatible group blocks further moves.
-Queued proposals use the shared write budget first.
+Identity disagreements use the shared write budget before outliers.
 
 `calibrate-outliers` scores the thresholds offline for each account and space.
 It simulates random and lookalike errors on 5% of eligible native tags and
@@ -127,7 +145,10 @@ The command leaves labels and settings unchanged.
 ### Preview
 
 `preview` lists every face a run would write, before any switch is on.
-It reads only each account's database: no NAS session, no switch and no calibration approval needed.
+It computes both phases from the local database without opening a NAS session.
+It projects enabled cleanup moves in memory before matching and leaves the
+queue unchanged. With writes disabled, `once` also emits the preview and saves
+the local clustering results.
 It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 
 - its proposal, photo and local face;
@@ -165,13 +186,13 @@ identity warnings. No automatic deletions are attempted.
 
 - `docker compose run --rm better-faces accounts`: list configured DSM principals without exposing secrets.
 - `docker compose run --rm better-faces check`: verify NAS API access as every configured principal.
-- `docker compose run --rm better-faces once`: sync, detect, cluster, and process queued native People operations.
-- `docker compose run --rm better-faces preview`: list the native writes queued per account and space (see [Preview](#preview)); reads only the local databases.
+- `docker compose run --rm better-faces once`: sync, detect, clean up eligible labels, then match new faces.
+- `docker compose run --rm better-faces preview`: plan native writes per account and space (see [Preview](#preview)); reads only the local databases.
 - `docker compose run --rm better-faces evaluate`: run Synopticon's label holdout evaluation separately for each user's library.
 - `docker compose run --rm better-faces exec <account-id> <command> [args…]`: run one Synopticon command as one account,
   e.g. `exec user1 eval grid '{"edge_threshold":[0.5,0.55,0.6]}'`.
   Only `check`, `eval` and `report` are allowed, since none of them writes to the NAS or queues proposals;
-  `recluster` is refused because native review would write its proposals once SPBF_WRITE_ENABLED is on.
+  `recluster` is excluded because it changes the queue.
   Use `eval grid`, which runs in memory, to compare parameters.
 - `docker compose up -d`: run the recurring headless scheduler.
 

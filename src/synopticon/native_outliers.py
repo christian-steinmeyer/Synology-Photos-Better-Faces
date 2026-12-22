@@ -80,6 +80,9 @@ def discover(conn, settings, space, rule, *, calibrate=False):
     run = conn.execute("SELECT MAX(run_id) FROM cluster_runs").fetchone()[0]
     if run is None:
         return {} if calibrate else []
+    if calibrate:
+        params = conn.execute("SELECT params_json FROM cluster_runs WHERE run_id=?", (run,)).fetchone()
+        run = json.loads(params[0]).get("validation_run_id", run)
     clusters = {}
     for r in conn.execute("""
         SELECT m.face_id, c.cluster_id, c.size, c.cohesion, c.map_space, c.mapped_person_id
@@ -108,7 +111,7 @@ def discover(conn, settings, space, rule, *, calibrate=False):
     if not calibrate:
         covered = set()
         covered_native = set()
-        for row in conn.execute("SELECT payload_json FROM review_queue WHERE kind='reassign'"):
+        for row in conn.execute("SELECT payload_json FROM review_queue WHERE kind='reassign' AND status<>'superseded'"):
             payload = json.loads(row["payload_json"])
             if payload.get("space") == space:
                 covered.add(payload.get("face_id"))

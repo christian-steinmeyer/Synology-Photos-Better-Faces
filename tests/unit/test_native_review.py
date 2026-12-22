@@ -422,18 +422,27 @@ def test_preview_budget_goes_first_to_faces_the_switches_allow(monkeypatch):
     assert (1, 11, "unnamed_group", "write") in planned
 
 
-def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypatch):
+def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypatch, tmp_settings, db_helpers):
     import json
     from synopticon import config
     from synopticon import native_review as nr
-    conn = _preview_queue(monkeypatch)
+    h = db_helpers
+    h.insert_person("personal", 42, "Alice")
+    for photo in range(4):
+        h.insert_photo("personal", photo)
+        fid = h.insert_face("personal", photo, 100, 100, 200, 200)
+        h.insert_embedding(fid, "arcface", [1., 0.])
+        if photo < 3:
+            h.insert_syno_face("personal", fid, photo, 42, (.1,.1,.3,.3))
+    h.conn.execute("UPDATE faces SET det_score=.99")
+    h.commit()
     for name, value in {"SPBF_WRITE_ENABLED": "false", "SPBF_NATIVE_REVIEW_ENABLED": "false",
                         "SPBF_AUTO_ASSIGN_ENABLED": "true",
                         "SPBF_CALIBRATION_APPROVED": "false"}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(config, "load_settings",
-                        lambda: SimpleNamespace(storage=SimpleNamespace(data_dir=tmp_path)))
-    monkeypatch.setattr(nr.store, "connect", lambda settings: conn)
+                        lambda: tmp_settings)
+    monkeypatch.setattr(nr.store, "connect", lambda settings: h.conn)
 
     def no_client(*a, **k):
         raise AssertionError("preview must not open a NAS session")
@@ -441,7 +450,7 @@ def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypat
     monkeypatch.setattr(nr, "SynoClient", no_client)
     assert nr.main(["preview", "--space", "personal"]) == 0
     saved = json.loads((tmp_path / "spbf-preview-personal.json").read_text())
-    auto = next(e for e in saved["faces"] if e["review_id"] == 2)
+    auto = next(e for e in saved["faces"] if e["photo_id"] == 3)
     assert (auto["mode"], auto["outcome"]) == ("auto_assign", "write")
     assert auto["blocked_by"] == ["SPBF_WRITE_ENABLED", "SPBF_CALIBRATION_APPROVED"]
     assert not list(tmp_path.glob("*.tmp"))
