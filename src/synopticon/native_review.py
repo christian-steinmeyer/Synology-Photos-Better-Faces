@@ -6,8 +6,8 @@ the-browser but undocumented Synology Photos HTTP APIs, never Synology's DB.
 """
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import dataclass, replace
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, replace
 import json
 import logging
 import math
@@ -18,7 +18,7 @@ from typing import Iterable
 
 import numpy as np
 
-from synopticon import audit
+from synopticon import audit, native_outliers
 from synopticon.db import store
 from synopticon.syno import foto
 from synopticon.syno.client import QuotedString, SynoClient
@@ -26,10 +26,12 @@ from synopticon.syno.client import QuotedString, SynoClient
 LOG = logging.getLogger("spbf.native")
 ASSIGN_KINDS = frozenset({"assign", "low_confidence"})
 REVIEW_KINDS = frozenset({"new_person", "assign", "low_confidence", "reassign"})
-SWITCHES = {"write": "SPBF_WRITE_ENABLED", "native_review": "SPBF_NATIVE_REVIEW_ENABLED",
+SWITCHES = {"outlier_review": "SPBF_OUTLIER_REVIEW_ENABLED",
+            "write": "SPBF_WRITE_ENABLED", "native_review": "SPBF_NATIVE_REVIEW_ENABLED",
             "reassign_review": "SPBF_REASSIGN_REVIEW_ENABLED",
             "auto_assign": "SPBF_AUTO_ASSIGN_ENABLED", "calibrated": "SPBF_CALIBRATION_APPROVED"}
-MODE_SWITCHES = {"reassign_review": ("write", "native_review", "reassign_review"),
+MODE_SWITCHES = {"outlier_review": ("write", "outlier_review"),
+                 "reassign_review": ("write", "native_review", "reassign_review"),
                  "auto_assign": ("write", "auto_assign", "calibrated"),
                  "unnamed_group": ("write", "native_review")}
 
@@ -44,6 +46,8 @@ class Policy:
     max_writes: int = 20
     max_faces_per_group: int = 200
     reassign_review: bool = False
+    outlier_review: bool = False
+    outliers: native_outliers.Thresholds = native_outliers.Thresholds()
 
     @classmethod
     def from_env(cls, *, require_calibration: bool = True) -> "Policy":
@@ -53,6 +57,7 @@ class Policy:
                 raise ValueError(f"{name} must be true or false")
             return value in ("true", "1")
         result = cls(
+            outliers=native_outliers.Thresholds.from_env(),
             **{attr: flag(name) for attr, name in SWITCHES.items()},
             min_similarity=float(os.getenv("SPBF_MIN_SIMILARITY", "0.90")),
             max_writes=int(os.getenv("SPBF_MAX_WRITES", "20")),
@@ -182,7 +187,7 @@ def _evidence(conn, face: ReviewFace, space, predicted):
         JOIN clusters c ON c.run_id=m.run_id AND c.cluster_id=m.cluster_id
         WHERE m.run_id=? AND m.face_id=?
     """, (face.run_id, face.face_id)).fetchone()
-    if mapping and mapping["mapped_person_id"] is not None and (
+    if predicted is not None and mapping and mapping["mapped_person_id"] is not None and (
         mapping["map_space"], mapping["mapped_person_id"]
     ) != (space, predicted):
         return {}
@@ -254,7 +259,8 @@ class ReviewGroups:
             if (pool, identity) == (action, predicted):
                 candidates.setdefault(target, []).extend(members)
         for target, members in candidates.items():
-            if len(members) >= self.limit or not _fits(conn, space, predicted, face, members):
+            identity = None if action.startswith("outlier:") else predicted
+            if len(members) >= self.limit or not _fits(conn, space, identity, face, members):
                 continue
             if client is None or _unnamed(client, space, target):
                 return target
@@ -287,6 +293,10 @@ class ReviewGroups:
                 raise RuntimeError("Interrupted group write needs manual review")
             return target
         target = self.choose(action, predicted, face, client=client)
+        return self.record(action, predicted, face, target)
+
+    def record(self, action, predicted, face, target):
+        conn, space = self.conn, self.space
         conn.execute("""
             INSERT INTO spbf_review_members
             (space, face_id, photo_id, review_id, run_id, action, predicted)
@@ -626,7 +636,8 @@ def _credible_disagreement(conn, row, payload, face, space):
 def _live_source(client, space, photo_id, bbox, payload):
     annotations = foto.list_item_faces(client, space, photo_id)
     matches = [f for f in annotations if _iou(f.bbox.as_tuple(), bbox) >= 0.75]
-    if len(matches) != 1 or any(f.person_id == payload["person_id"] for f in annotations):
+    if len(matches) != 1 or (payload.get("person_id") and any(
+            f.person_id == payload["person_id"] for f in annotations)):
         return None
     current = matches[0]
     if (current.face_id == payload["syno_face_id"]
@@ -652,13 +663,124 @@ def _proposal_faces(conn, row, space: str):
     return payload, all_faces, faces
 
 
-def process(conn, client, space: str, policy: Policy) -> dict:
+def _outlier_pools(conn, space, run):
+    """Follow surviving members across reclustering, never a recycled cluster ID."""
+    pools = defaultdict(set)
+    clusters = defaultdict(set)
+    for row in conn.execute("""
+        SELECT DISTINCT c.cluster_id, m.action, m.predicted
+        FROM spbf_review_members m JOIN cluster_members c ON c.face_id=m.face_id
+        WHERE c.run_id=? AND m.space=? AND m.action LIKE 'outlier:%'
+    """, (run, space)):
+        pool = (row["action"], row["predicted"])
+        pools[row["cluster_id"]].add(pool)
+        clusters[pool].add(row["cluster_id"])
+    # A split or merge leaves no unique group to extend.
+    result = {}
+    for cid, keys in pools.items():
+        key = next(iter(keys))
+        result[cid] = key if len(keys) == 1 and len(clusters[key]) == 1 else None
+    return result
+
+
+def _route_outliers(conn, space, policy, candidates, used, *, client=None, stats=None):
+    """Use the same group selection in local preview and live execution."""
+    groups = ReviewGroups(conn, space, policy.max_faces_per_group)
+    entries = []
+    completed = set()
+    if not candidates:
+        return entries
+    pools = _outlier_pools(conn, space, candidates[0].run)
+    for item in candidates:
+        # Queue IDs are positive. Negative local face IDs give the existing
+        # journal a stable key without inserting synthetic upstream proposals.
+        rid = -item.fid
+        pool = pools.get(item.cluster, (f"outlier:{item.run}", item.cluster))
+        if pool is None:
+            continue
+        action, cluster_key = pool
+        source = item.source
+        faces = _source_faces(conn, {"face_id": item.fid}, "outlier", item.run)
+        if not faces or faces[0][1] != space:
+            continue
+        fid, _, photo, bbox = faces[0]
+        if conn.execute("""
+            SELECT 1 FROM spbf_native_journal WHERE space=? AND
+                (local_face_id=? OR (photo_id=? AND syno_face_id=?))
+            UNION ALL SELECT 1 FROM spbf_review_members WHERE space=? AND face_id=?
+        """, (space, fid, photo, item.native, space, fid)).fetchone():
+            continue
+        face = ReviewFace(rid, fid, photo, item.run)
+        if client is not None and used >= policy.max_writes:
+            break
+        try:
+            target = groups.choose(action, cluster_key, face, client=client)
+            # Never split a full, incompatible, retired or interrupted cluster.
+            existing = conn.execute("""
+                SELECT 1 FROM spbf_review_members WHERE space=? AND action=? AND predicted=?
+            """, (space, action, cluster_key)).fetchone()
+            planned = any(k[:2] == pool for k in groups.planned)
+            if target is None and (existing or planned):
+                outcome = "group_limit_or_conflict"
+            elif used >= policy.max_writes:
+                outcome = "write_budget"
+            else:
+                outcome = "write"
+            if client is None:
+                destination = ({"group_id": target} if target and target > 0 else
+                               {"new_group": True, "seed_review_id": target or rid})
+                entries.append(dict(review_id=rid, kind="outlier", mode="outlier_review",
+                                    space=space, photo_id=photo, local_face_id=fid,
+                                    cluster_id=item.cluster, similarity=item.similarity,
+                                    auto_assign_eligible=False, confidence=None,
+                                    source=dict(person_id=source, face_id=item.native),
+                                    target=destination if outcome != "group_limit_or_conflict" else None,
+                                    outcome=outcome))
+                if outcome == "write":
+                    groups.planned.setdefault((action, cluster_key, target or rid), []).append(face)
+                    used += 1
+                continue
+            if outcome != "write":
+                stats["skipped"] += 1
+                continue
+            try:
+                person = foto.get_person(client, space, source)
+            except LookupError:
+                stats["skipped"] += 1
+                continue
+            current = _live_source(client, space, photo, bbox, {
+                "syno_face_id": item.native, "from_person_id": source,
+                "from_person_name": item.name, "bbox_normalized": bbox, "person_id": target,
+            })
+            if (person.id != source or person.space != space or person.name != item.name
+                    or (person.item_count or 0) <= policy.outliers.retain or current is None):
+                stats["skipped"] += 1
+                continue
+            groups.record(action, cluster_key, face, target)
+            stats["face_writes"] += 1
+            used += 1
+            group = _separate_unnamed(conn, client, space, photo, bbox, rid, fid,
+                                      current, target=target, excluded=source)
+            if group not in completed:
+                completed.add(group)
+                stats["unknown_groups"] += 1
+        except Exception:
+            if client is None:
+                raise
+            LOG.exception("Outlier review failed for face %s in %s", fid, space)
+            stats["failed"] += 1
+            if stats["failed"] >= 3:
+                break
+    return entries
+
+
+def process(conn, client, space: str, policy: Policy, settings=None) -> dict:
     """Process pending proposals independently by space; defer failing rows."""
     _journal(conn)
     rows = _queued(conn, space)
     stats = {"proposals": len(rows), "assigned": 0, "unknown_groups": 0,
              "skipped": 0, "failed": 0, "deferred": 0, "face_writes": 0}
-    if not (policy.native_review or policy.auto_assign):
+    if not (policy.native_review or policy.auto_assign or policy.outlier_review):
         return stats
     groups = ReviewGroups(conn, space, policy.max_faces_per_group)
     staging_id = None
@@ -752,6 +874,10 @@ def process(conn, client, space: str, policy: Policy) -> dict:
             # but deferred rows no longer monopolize subsequent invocations.
             if stats["failed"] >= 3:
                 break
+    if (policy.write and policy.outlier_review and stats["failed"] < 3
+            and stats["face_writes"] < policy.max_writes):
+        candidates = native_outliers.discover(conn, settings, space, policy.outliers)
+        _route_outliers(conn, space, policy, candidates, stats["face_writes"], client=client, stats=stats)
     return stats
 
 
@@ -836,7 +962,7 @@ def _summary(faces: list[dict]) -> dict:
     return {"modes": modes, "groups": list(groups.values())}
 
 
-def preview(conn, space: str, policy: Policy) -> dict:
+def preview(conn, space: str, policy: Policy, settings=None) -> dict:
     """Every face a run in space would write, from the local database alone.
 
     A face the switches already allow gets the outcome a run would give it with
@@ -846,6 +972,12 @@ def preview(conn, space: str, policy: Policy) -> dict:
     allowed = _plan(conn, space, policy)
     everything = _plan(conn, space, replace(policy, native_review=True, reassign_review=True,
                                             auto_assign=True, calibrated=True))
+    if settings is not None or policy.outlier_review:
+        candidates = native_outliers.discover(conn, settings, space, policy.outliers)
+        plan = allowed if policy.outlier_review else everything
+        used = sum(e["outcome"] == "write" for batch in plan.values() for e in batch)
+        for entry in _route_outliers(conn, space, policy, candidates, used):
+            everything[entry["review_id"]] = [entry]
     faces = [{**entry, "blocked_by": [SWITCHES[s] for s in MODE_SWITCHES[entry["mode"]]
                                       if not getattr(policy, s)]}
              for review_id, entries in everything.items()
@@ -908,7 +1040,7 @@ def main(argv=None) -> int:
     import argparse
     from synopticon.config import load_settings
     parser = argparse.ArgumentParser(description="Native Synology Photos headless writer")
-    parser.add_argument("command", choices=["run", "preview", "report"])
+    parser.add_argument("command", choices=["run", "preview", "report", "calibrate-outliers"])
     parser.add_argument("--space", choices=["personal", "shared"])
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -920,8 +1052,14 @@ def main(argv=None) -> int:
             return 0
         if args.space is None:
             parser.error("--space is required for run/preview")
+        if args.command == "calibrate-outliers":
+            rule = native_outliers.Thresholds.from_env()
+            metrics = native_outliers.discover(conn, settings, args.space, rule, calibrate=True)
+            print(json.dumps({"account": Path(settings.storage.data_dir).name, "space": args.space,
+                              "thresholds": asdict(rule), "metrics": metrics}, sort_keys=True))
+            return 0
         if args.command == "preview":
-            result = preview(conn, args.space, Policy.from_env(require_calibration=False))
+            result = preview(conn, args.space, Policy.from_env(require_calibration=False), settings)
             path = Path(settings.storage.data_dir) / f"spbf-preview-{args.space}.json"
             _write_json(path, result)
             for mode, summary in result["summary"]["modes"].items():
@@ -930,11 +1068,11 @@ def main(argv=None) -> int:
             LOG.info("Wrote %d preview entries to %s", len(result["faces"]), path)
             return 0
         policy = Policy.from_env()
-        if not (policy.native_review or policy.auto_assign):
-            LOG.info("Native review and automatic assignment are disabled")
+        if not (policy.native_review or policy.auto_assign or policy.outlier_review):
+            LOG.info("Native writes are disabled")
             return 0
         with SynoClient(settings, conn) as client:
-            stats = process(conn, client, args.space, policy)
+            stats = process(conn, client, args.space, policy, settings)
         print(json.dumps({"space": args.space, **stats}, sort_keys=True))
         return 1 if stats["failed"] else 0
     finally:

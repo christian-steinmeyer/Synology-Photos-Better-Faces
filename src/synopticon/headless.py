@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Headless multi-account Synopticon")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
+    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers"):
         commands.add_parser(name)
     exec_parser = commands.add_parser(
         "exec", help="run one synopticon command that never writes to the NAS, as one account")
@@ -188,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")
         return 0
-    if args.command in ("check", "evaluate", "preview"):
+    if args.command in ("check", "evaluate", "preview", "calibrate-outliers"):
         for account in accounts:
             env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
                 for sp in account["spaces"]:
                     subprocess.run(
                         [sys.executable, "-m", "synopticon.native_review",
-                         "preview", "--space", sp], env=env, check=True,
+                         args.command, "--space", sp], env=env, check=True,
                     )
         return 0
     # All downloaded weights live in the persistent models volume. The
