@@ -229,6 +229,16 @@ class ReviewGroups:
     def __init__(self, conn, space, limit):
         self.conn, self.space, self.limit = conn, space, limit
         self.planned = {}
+        self.planned_faces: set[int] = set()
+
+    def check_available(self, review_id: int, face_id: int) -> None:
+        if face_id in self.planned_faces or self.conn.execute("""
+            SELECT 1 FROM spbf_native_journal
+            WHERE space=? AND local_face_id=? AND review_id<>?
+            UNION ALL SELECT 1 FROM spbf_review_members
+            WHERE space=? AND face_id=? AND review_id<>?
+        """, (self.space, face_id, review_id, self.space, face_id, review_id)).fetchone():
+            raise RuntimeError("Face already claimed by another review")
 
     def choose(self, action, predicted, face, *, client=None, pinned=None):
         """Return a native ID or, in preview, a provisional seed review ID."""
@@ -248,7 +258,7 @@ class ReviewGroups:
                 ReviewFace(row["review_id"], row["face_id"], row["photo_id"], row["run_id"])
             )
         for (pool, identity, target), members in self.planned.items():
-            if (pool, identity) == (action, predicted):
+            if (pool, identity) == (action, predicted) and pinned in (None, target):
                 candidates.setdefault(target, []).extend(members)
         for target, members in candidates.items():
             if len(members) >= self.limit or not _fits(conn, space, predicted, face, members):
@@ -262,7 +272,8 @@ class ReviewGroups:
             conn.commit()
         return None
 
-    def reserve(self, action, predicted, face, client):
+    def _destination(self, action, predicted, face, client) -> tuple[int | None, bool]:
+        """Return the chosen group and whether this face already has a reservation."""
         conn, space = self.conn, self.space
         prior = conn.execute("""
             SELECT * FROM spbf_review_members WHERE space=? AND face_id=?
@@ -279,11 +290,30 @@ class ReviewGroups:
                 seed = conn.execute("""
                     SELECT state FROM spbf_native_journal WHERE review_id=? AND local_face_id=?
                 """, (face.review_id, face.face_id)).fetchone()
-                if seed and seed["state"] == "separating" and _unnamed(client, space, target):
-                    return target
+                if (seed and seed["state"] == "separating"
+                        and (client is None or _unnamed(client, space, target))):
+                    return target, True
                 raise RuntimeError("Interrupted group write needs manual review")
+            return target, True
+        return self.choose(action, predicted, face, client=client), False
+
+    def preview_target(self, action, predicted, face, *, will_write):
+        target, reserved = self._destination(action, predicted, face, client=None)
+        # A saved destination already contributes to the group's size and evidence.
+        if will_write and not (reserved and target):
+            key = (action, predicted, target or -face.review_id)
+            self.planned.setdefault(key, []).append(face)
+        if target is None:
+            return {"new_group": True}
+        if target < 0:
+            return {"new_group": True, "seed_review_id": -target}
+        return {"group_id": target}
+
+    def reserve(self, action, predicted, face, client):
+        target, reserved = self._destination(action, predicted, face, client)
+        if reserved:
             return target
-        target = self.choose(action, predicted, face, client=client)
+        conn, space = self.conn, self.space
         conn.execute("""
             INSERT INTO spbf_review_members
             (space, face_id, photo_id, review_id, run_id, action, predicted)
@@ -621,13 +651,7 @@ def process(conn, client, space: str, policy: Policy) -> dict:
                 if automatic:
                     _direct_assign(conn, client, row_id, face_id, face_space, photo_id, bbox, person_id)
                 else:
-                    if conn.execute("""
-                        SELECT 1 FROM spbf_native_journal
-                        WHERE space=? AND local_face_id=? AND review_id<>?
-                        UNION ALL SELECT 1 FROM spbf_review_members
-                        WHERE space=? AND face_id=? AND review_id<>?
-                    """, (space, face_id, row_id, space, face_id, row_id)).fetchone():
-                        raise RuntimeError("Face already journaled by another review")
+                    groups.check_available(row_id, face_id)
                     if row["kind"] in ASSIGN_KINDS and payload.get("person_id"):
                         face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
                         group_id = groups.reserve("assignment", _predicted_person(payload), face, client)
@@ -704,19 +728,24 @@ def _plan(conn, space: str, policy: Policy) -> dict[int, list[dict]]:
                 else:
                     writes += 1
                     outcome = "write"
-                if (mode == "unnamed_group" and row["kind"] in ASSIGN_KINDS
-                        and payload.get("person_id") and not group_id):
-                    face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
-                    predicted = _predicted_person(payload)
-                    candidate = groups.choose("assignment", predicted, face)
-                    if candidate:
-                        target = ({"group_id": candidate} if candidate > 0 else
-                                  {"new_group": True, "seed_review_id": -candidate})
+                item = {**entry, "photo_id": photo_id, "local_face_id": face_id}
+                try:
+                    if mode == "unnamed_group":
+                        groups.check_available(row_id, face_id)
+                        if row["kind"] in ASSIGN_KINDS and payload.get("person_id"):
+                            face = ReviewFace(row_id, face_id, photo_id, row["run_id"])
+                            target = groups.preview_target(
+                                "assignment", _predicted_person(payload), face, will_write=outcome == "write"
+                            )
+                except RuntimeError as exc:
+                    entries.append({**item, "outcome": "error" if outcome == "write" else outcome,
+                                    "error": str(exc)})
                     if outcome == "write":
-                        key = ("assignment", predicted, candidate or -row_id)
-                        groups.planned.setdefault(key, []).append(face)
-                entries.append({**entry, "photo_id": photo_id, "local_face_id": face_id,
-                                "target": target, "outcome": outcome})
+                        break
+                    continue
+                if outcome == "write":
+                    groups.planned_faces.add(face_id)
+                entries.append({**item, "target": target, "outcome": outcome})
             plan[row_id] = entries
         except Exception as exc:
             plan[row_id] = [{**entry, "outcome": "error", "error": str(exc)}]

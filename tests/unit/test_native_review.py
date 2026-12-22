@@ -540,8 +540,9 @@ def _review_library(monkeypatch):
     monkeypatch.setattr(nr.foto, "list_item_faces",
                         lambda c, sp, pid: [photos[pid]] if pid in photos else [])
 
-    def run(space="personal", limit=200):
+    def run(space="personal", limit=200, max_writes=20):
         return nr.process(conn, Client(), space, Policy(write=True, native_review=True,
+                                                        max_writes=max_writes,
                                                         max_faces_per_group=limit))
 
     return SimpleNamespace(conn=conn, queue=queue, run=run, people=people, adds=adds)
@@ -648,4 +649,79 @@ def test_distinct_action_pool_and_changed_evidence(monkeypatch):
     assert groups.choose("assignment", 42, face) == 901
     lib.conn.execute("DELETE FROM embeddings WHERE face_id=1")
     assert lib.run()["failed"] == 0
+    assert lib.adds == [5, 5]
+
+
+@pytest.mark.parametrize("first_kind", ["assign", "new_person"])
+def test_preview_does_not_plan_a_face_in_two_groups(monkeypatch, first_kind):
+    from synopticon import native_review as nr
+
+    lib = _review_library(monkeypatch)
+    lib.queue(1, kind=first_kind)
+    lib.queue(1, predicted=43, kind="low_confidence")
+    lib.queue(2, predicted=43)
+    policy = Policy(native_review=True)
+    plan = nr.preview(lib.conn, "personal", policy)
+    assert _planned(plan) == [
+        (1, 1, "unnamed_group", "write"),
+        (2, 1, "unnamed_group", "error"),
+        (3, 2, "unnamed_group", "write"),
+    ]
+    assert plan["faces"][1]["target"] is None
+    assert "another review" in plan["faces"][1]["error"]
+    assert plan["faces"][2]["target"] == {"new_group": True}
+    assert [g["review_id"] for g in plan["summary"]["groups"]] == [1, 3]
+
+    assert lib.run()["failed"] == 1
+    lib.conn.execute("UPDATE spbf_native_retry SET retry_at=0")
+    retry = nr.preview(lib.conn, "personal", policy)
+    assert _planned(retry) == [(2, 1, "unnamed_group", "error")]
+    assert retry["summary"]["groups"] == []
+
+
+def test_singleton_then_direct_add_with_one_write_per_run(monkeypatch):
+    from synopticon import native_review as nr
+
+    lib = _review_library(monkeypatch)
+    lib.queue(1)
+    lib.queue(2, kind="low_confidence")
+    policy = Policy(native_review=True, max_writes=1)
+    first, second = nr.preview(lib.conn, "personal", policy)["faces"]
+    assert first["outcome"] == "write"
+    assert second["outcome"] == "write_budget"
+    assert second["target"] == {"new_group": True, "seed_review_id": first["review_id"]}
+    assert lib.run(max_writes=1)["face_writes"] == 1
+    assert lib.adds == [5]
+    remaining, = nr.preview(lib.conn, "personal", policy)["faces"]
+    assert remaining["target"] == {"group_id": 901}
+    assert lib.run(max_writes=1)["face_writes"] == 1
+    assert lib.adds == [5, 901]
+    assert len(lib.people) == 1
+
+
+def test_preview_keeps_interrupted_assignment_pinned(monkeypatch):
+    from synopticon import native_review as nr
+
+    lib = _review_library(monkeypatch)
+    lib.queue(1)
+    lib.run()
+    lib.queue(2)
+    groups = nr.ReviewGroups(lib.conn, "personal", 10)
+    assert groups.reserve("assignment", 42, nr.ReviewFace(2, 2, 2, 2), object()) == 901
+
+    # A fresh compatible group cannot replace the original destination on retry.
+    nr._record_failure(lib.conn, 2, "personal", TimeoutError())
+    lib.conn.execute("UPDATE spbf_native_retry SET retry_at=0")
+    lib.conn.execute("DELETE FROM embeddings WHERE face_id=1")
+    lib.queue(3)
+    changes = lib.conn.total_changes
+    plan = nr.preview(lib.conn, "personal", Policy(native_review=True))
+    assert lib.conn.total_changes == changes
+    assert _planned(plan) == [
+        (3, 3, "unnamed_group", "write"),
+        (2, 2, "unnamed_group", "error"),
+    ]
+    assert plan["faces"][0]["target"] == {"new_group": True}
+    assert plan["faces"][1]["target"] is None
+    assert lib.run()["failed"] == 1
     assert lib.adds == [5, 5]

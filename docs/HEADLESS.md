@@ -71,6 +71,36 @@ redirected group stops receiving faces. Interrupted writes with an ambiguous
 destination need manual review. Existing groups without membership evidence
 from this version stay separate.
 
+### Verify visibility in Synology Photos
+
+Visibility in **People** and **Who's this?** is unverified for both a single face and a group.
+A successful API readback only confirms the annotation.
+Repeat this check for each account and space before enabling routine writes.
+
+1. Use a separate Compose project with its own data directory, one test account,
+   one space, disposable photos and a staging person.
+   Keep the scheduler stopped and automatic assignment off.
+   Set `SPBF_NATIVE_REVIEW_ENABLED=true`, `SPBF_WRITE_ENABLED=false`,
+   `SPBF_MAX_WRITES=1` and `SPBF_MAX_GROUP_FACES` to at least 2.
+2. Run `docker compose run --rm better-faces once` to populate the queue,
+   then `docker compose run --rm better-faces preview`.
+   Check the [preview](#preview) for two compatible assignment proposals on different photos.
+   The first should start a new group and the second should reference the first
+   via `seed_review_id` with outcome `write_budget`.
+   Stop if there are unrelated proposals. Each `once` reruns clustering.
+3. Run `docker compose run --rm -e SPBF_WRITE_ENABLED=true better-faces once`.
+   Open the first photo and confirm the face left staging.
+   Refresh People and Who's this? separately and check whether you can find
+   and open the singleton in each. Leave it unnamed.
+4. Preview again. Check that the second face now targets an existing `group_id`.
+   Repeat the one-off write command and inspect both views again.
+   Check whether the same unnamed person contains both photos
+   and whether you can identify them together in Who's this?.
+
+Record the DSM and Photos versions, space, time waited after each write
+and visibility in each view for each step here, including absent results.
+Keep names, IDs and photos private.
+
 ### Preview
 
 `preview` lists every face a run would write, before any switch is on.
@@ -88,6 +118,9 @@ It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
   `write_budget`, `group_limit`, `retry_backoff`, `no_surviving_face` or `error`.
 
 Outcomes assume the `blocked_by` switches are on and that no write fails.
+If another proposal already claimed a face or a saved group no longer fits,
+the preview leaves the group target empty and reports the conflict.
+Checking a conflict during a write attempt consumes one slot in the write budget.
 The summary counts outcomes per mode, which is also logged, and per unnamed group.
 
 ## Calibrated automatic assignment
