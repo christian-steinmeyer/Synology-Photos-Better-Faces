@@ -178,6 +178,23 @@ It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 Outcomes assume the `blocked_by` switches are on and that no write fails.
 The summary counts outcomes per mode, which is also logged, and per unnamed group.
 
+## Named group preview
+
+The `named_groups` section evaluates current duplicate suggestions within
+one account and space. Both groups need complete membership records and
+at least three distinct supported photos each. Every face must agree with
+its own group and the other group on average. The similarity floor is the
+highest of 0.60, the merge centroid threshold and the minimum cohesion.
+
+The proposed target needs at least two more supported photos, a lead of
+at least 25% over the source, and at least as much internal agreement.
+Shared photos, competing pairs and overlapping identity cleanup block a
+recommendation. `fits_budget` compares the entire source with the remaining
+cleanup budget and group limit. The preview reserves no writes.
+
+Staging would remove the source label before a manual merge decision.
+Native staging is blocked. Better Faces leaves both names intact.
+
 ## Calibrated automatic assignment
 
 Automatic assignment requires the master write switch, `SPBF_AUTO_ASSIGN_ENABLED`,

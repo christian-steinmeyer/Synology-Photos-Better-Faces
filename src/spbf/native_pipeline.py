@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import native_outliers, native_persistence, nonfaces
+from . import named_groups, native_outliers, native_persistence, nonfaces
 from . import native_review as review
 from synopticon.cluster import crossref, graph
 from synopticon.db import store
@@ -518,6 +518,7 @@ def _phases(conn, settings, spaces, policy, client, persist):
             stats[space]["face_writes"] += used
             stats[space]["failed"] += failed
 
+    named = named_groups.preview(conn, settings, validation, data, labels, native, disputed, spaces)
     planned = {
         space: [
             e
@@ -613,6 +614,12 @@ def _phases(conn, settings, spaces, policy, client, persist):
         remaining = replace(
             policy, max_writes=max(0, policy.max_writes - used), outlier_review=False
         )
+        plan["named_groups"] = named[space]
+        for pair in named[space]:
+            if "source" in pair:
+                pair["fits_budget"] = pair["source"]["faces"] <= min(
+                    remaining.max_writes, remaining.max_faces_per_group
+                )
         matches = review.preview(conn, space, remaining, run_id=fresh_run, candidates=[])
         plan["faces"][:0] = recovery[space][0]
         plan["faces"].extend(matches["faces"])
