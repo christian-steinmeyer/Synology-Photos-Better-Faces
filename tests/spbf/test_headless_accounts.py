@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from synopticon.headless import load_accounts
+from spbf.headless import load_accounts
 
 
 def test_two_personal_spaces_and_shared(tmp_path, monkeypatch):
@@ -40,7 +40,7 @@ def test_missing_secret_fails_closed(tmp_path, monkeypatch):
         load_accounts(path)
 
 def test_compose_only_configuration(tmp_path, monkeypatch):
-    from synopticon.headless import account_environment
+    from spbf.headless import account_environment
     monkeypatch.setenv("SPBF_ACCOUNTS_JSON", json.dumps({"accounts": [
         {"id": "one", "username": "user1", "password_env": "PASS_1", "spaces": ["personal"],
          "staging_person_ids": {"personal": 42}},
@@ -77,7 +77,7 @@ def _two_accounts_with_codes(monkeypatch):
 
 
 def test_account_environment_holds_only_its_own_credentials(tmp_path, monkeypatch):
-    from synopticon.headless import account_environment
+    from spbf.headless import account_environment
     entries = _two_accounts_with_codes(monkeypatch)
     env = account_environment(entries[0], entries, data_root=tmp_path)
     for key in ("PASS_1", "OTP_1", "PASS_2", "OTP_2", "SPBF_ACCOUNTS_JSON"):
@@ -90,7 +90,7 @@ def test_account_environment_holds_only_its_own_credentials(tmp_path, monkeypatc
 
 
 def test_model_download_receives_no_account_credentials(tmp_path, monkeypatch):
-    from synopticon import headless
+    from spbf import headless
     from synopticon.pipeline import manifest
     _two_accounts_with_codes(monkeypatch)
     monkeypatch.setenv("SPBF_DATA_DIR", str(tmp_path / "data"))
@@ -112,7 +112,7 @@ def test_model_download_receives_no_account_credentials(tmp_path, monkeypatch):
 def _spawned(tmp_path, monkeypatch):
     """Child processes ``main`` would start, each exiting with 3."""
     from types import SimpleNamespace
-    from synopticon import headless
+    from spbf import headless
     _two_accounts_with_codes(monkeypatch)
     monkeypatch.setenv("SPBF_DATA_DIR", str(tmp_path))
     calls = []
@@ -131,7 +131,7 @@ def _spawned(tmp_path, monkeypatch):
 ], ids=["eval", "report"])
 def test_exec_runs_the_command_as_the_named_account(command, tmp_path, monkeypatch):
     import sys
-    from synopticon import headless
+    from spbf import headless
     calls = _spawned(tmp_path, monkeypatch)
 
     assert headless.main(["exec", "two", *command]) == 3
@@ -148,7 +148,7 @@ def test_exec_runs_the_command_as_the_named_account(command, tmp_path, monkeypat
     (["nobody", "check"], "unknown account 'nobody'"),
 ], ids=["apply", "apply-all", "recluster", "unknown-account"])
 def test_exec_refuses_before_spawning(argv, reason, tmp_path, monkeypatch, capsys):
-    from synopticon import headless
+    from spbf import headless
     calls = _spawned(tmp_path, monkeypatch)
 
     with pytest.raises(SystemExit) as exc:
@@ -170,7 +170,7 @@ def test_shared_space_single_account(monkeypatch):
 
 def test_failures_do_not_skip_other_accounts_or_spaces(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from synopticon import headless
+    from spbf import headless
 
     def environment(account, accounts, *, data_root):
         if account["id"] == "broken":
@@ -192,6 +192,6 @@ def test_failures_do_not_skip_other_accounts_or_spaces(tmp_path, monkeypatch):
     assert calls == [
         ["synopticon", "sync"],
         ["synopticon", "extract"],
-        ["synopticon.native_review", "run"],
-        ["synopticon.native_review", "report"],
+        ["spbf.native_review", "run"],
+        ["spbf.native_review", "report"],
     ]

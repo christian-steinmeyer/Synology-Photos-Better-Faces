@@ -8,6 +8,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project --no-dev --extra cpu --extra faiss
 COPY . .
 RUN uv sync --frozen --no-dev --extra cpu --extra faiss
+RUN uv pip install --python /opt/venv/bin/python --no-deps ./src/spbf
 
 FROM python:3.11-slim-bookworm AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0     && rm -rf /var/lib/apt/lists/*
@@ -17,5 +18,6 @@ COPY --from=builder /app/scripts /app/scripts
 WORKDIR /app
 ENV PATH="/opt/venv/bin:$PATH"     SYNOPTICON_STORAGE__DATA_DIR=/data     SYNOPTICON_STORAGE__MODELS_DIR=/models     SYNOPTICON_INFERENCE__DEVICE=cpu
 VOLUME ["/data", "/models"]
-ENTRYPOINT ["synopticon"]
+RUN python -c "import spbf.native_pipeline" && python -m spbf.headless --help
+ENTRYPOINT ["python", "-m", "spbf.headless"]
 CMD ["--help"]

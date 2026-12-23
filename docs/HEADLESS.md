@@ -205,3 +205,17 @@ Automatic assignment is always disabled until both the master write switch and c
 The container uses `docker/Dockerfile.headless`, which deliberately excludes
 Synopticon's Vue frontend and FastAPI review dependencies. All configuration
 is supplied directly through Compose environment variables.
+
+## Project layout
+
+Better Faces owns the `spbf` package in `src/spbf/` and its tests in
+`tests/spbf/`. The CPU image installs this package alongside Synopticon.
+Compose starts `python -m spbf.headless`. Existing Compose commands, account
+directories, environment variables and databases remain the same. Custom
+entrypoints that use `synopticon.headless` need the new module path.
+
+Keep headless changes out of `src/synopticon/` and upstream tests in
+`tests/unit/`. The sidecar imports Synopticon in one direction. The headless
+workflows, Dockerfile, Compose configuration and this guide belong to the fork.
+The PR boundary check reports changes under `src/synopticon/`. Maintainers
+reserve the `upstream-sync` label for intentional upstream imports.

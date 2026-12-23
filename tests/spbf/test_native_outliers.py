@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from synopticon import native_outliers as outliers, native_review as review
+from spbf import native_outliers as outliers, native_review as review
 from synopticon.config import Settings
 
 
