@@ -165,6 +165,11 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing"):
         commands.add_parser(name)
+    snapshot = commands.add_parser("face-snapshot", help="read live photo annotations and person metadata")
+    snapshot.add_argument("account")
+    snapshot.add_argument("space", choices=["personal", "shared"])
+    snapshot.add_argument("person_id", type=int)
+    snapshot.add_argument("photo_ids", nargs="+", type=int)
     exec_parser = commands.add_parser(
         "exec", help="run one synopticon command that never writes to the NAS, as one account")
     exec_parser.add_argument("account")
@@ -174,11 +179,20 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_root = Path(os.environ.get("SPBF_DATA_DIR", "/data")).resolve()
     accounts = load_accounts()
-    if args.command == "exec":
+    if args.command in ("exec", "face-snapshot"):
         account = next((a for a in accounts if a["id"] == args.account), None)
         if account is None:
-            exec_parser.error(f"unknown account {args.account!r}")
+            parser.error(f"unknown account {args.account!r}")
         env = account_environment(account, accounts, data_root=data_root)
+        if args.command == "face-snapshot":
+            if args.space not in account["spaces"]:
+                parser.error("space unavailable for this account")
+            if min(args.person_id, *args.photo_ids) <= 0:
+                parser.error("expected positive person and photo IDs")
+            return subprocess.run(
+                [sys.executable, "-m", "spbf.face_snapshot", args.account, args.space,
+                 str(args.person_id), *map(str, args.photo_ids)], env=env, check=False,
+            ).returncode
         return subprocess.run([sys.executable, "-m", "synopticon", args.child, *args.args],
                               env=env, check=False).returncode
     if args.command == "accounts":
