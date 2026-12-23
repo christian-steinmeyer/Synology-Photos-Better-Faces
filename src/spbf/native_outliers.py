@@ -93,12 +93,23 @@ def discover(conn, settings, space, rule, *, calibrate=False):
                                    (r["map_space"], r["mapped_person_id"]))
     ids, vectors = graph.load_fused(conn, settings)
     valid = np.isclose(np.einsum("ij,ij->i", vectors, vectors), 1.0, atol=1e-5)
+    meta = None
+    if settings.detection.validate_annotations:
+        from .nonfaces import assess
+
+        meta = crossref._load_face_meta(conn)
+        spaces = {info["space"] for info in meta.values()}
+        rejected = assess(conn, settings, spaces, meta)[1]
+        valid &= np.fromiter((fid not in rejected for fid in ids), dtype=bool, count=len(ids))
     if not valid.all():
         ids, vectors = ids[valid], vectors[valid]
     # Missing members invalidate the saved cohesion after re-extraction.
     surviving = Counter(clusters[f][0] for f in ids if f in clusters)
     clusters = {fid: info for fid, info in clusters.items() if surviving[info[0]] == info[1]}
     labels, native = crossref.label_faces_with_ids(conn, settings)
+    present = set(ids)
+    labels = {fid: key for fid, key in labels.items() if fid in present}
+    native = {fid: sid for fid, sid in native.items() if fid in present}
     names = {(r["space"], r["id"]): r["name"] for r in conn.execute(
         "SELECT space, id, name FROM persons WHERE deleted=0 AND TRIM(name)<>''")}
     scores = {r["face_id"]: r["det_score"] for r in conn.execute(
@@ -124,7 +135,8 @@ def discover(conn, settings, space, rule, *, calibrate=False):
     # Hold the embedding partition fixed, but recompute mappings and competing
     # reassignments after injecting errors so clean labels cannot leak through.
     known = crossref.load_known_persons(conn)
-    meta = crossref._load_face_meta(conn)
+    if meta is None:
+        meta = crossref._load_face_meta(conn)
     photos = crossref._load_person_photos(conn)
     partition = np.array([clusters.get(int(f), (-1,))[0] for f in ids])
     pool = [int(f) for f in ids if f in native and f in clusters
