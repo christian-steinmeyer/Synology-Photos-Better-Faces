@@ -132,3 +132,91 @@ def test_cross_space_pair_is_not_a_candidate(library, db_helpers, tmp_settings):
     for space in spaces:
         path = tmp_settings.storage.data_dir / f"spbf-preview-{space}.json"
         assert not json.loads(path.read_text())["named_groups"]
+
+
+def _warnings(conn, settings):
+    directory = settings.storage.data_dir
+    native_review._report(conn, directory)
+    return [
+        item
+        for item in json.loads((directory / "spbf-issues.json").read_text())
+        if item["type"] == "identity_warning"
+    ]
+
+
+def test_revalidated_pair_refreshes_report_in_place(library, db_helpers, tmp_settings):
+    add, plan = library
+    add(1, 7)
+    add(2, 5)
+    plan(live=True)
+    conn = db_helpers.conn
+    (original,) = _warnings(conn, tmp_settings)
+    conn.execute("UPDATE persons SET name='Corrected' WHERE id=2")
+    db_helpers.commit()
+    plan()
+    assert _warnings(conn, tmp_settings) == [original]
+    plan(live=True)
+    (updated,) = _warnings(conn, tmp_settings)
+    assert updated["id"] == original["id"]
+    assert updated["details"]["person_b"]["name"] == "Corrected"
+
+
+def test_withdrawn_pair_leaves_report(library, db_helpers, tmp_settings):
+    add, plan = library
+    add(1, 7)
+    add(2, 5)
+    plan(live=True)
+    conn = db_helpers.conn
+    assert _warnings(conn, tmp_settings)
+    conn.execute("UPDATE faces SET det_score=.01 WHERE photo_id>=200")
+    db_helpers.commit()
+    assert not plan(live=True)["named_groups"]
+    assert not _warnings(conn, tmp_settings)
+
+
+def test_pair_refresh_respects_scope_and_decisions(library, db_helpers, tmp_settings):
+    add, plan = library
+    add(1, 7)
+    add(2, 5)
+    conn = db_helpers.conn
+    for space, status in [("shared", "pending"), ("personal", "hidden")]:
+        payload = {
+            "person_a": {"space": space, "person_id": 2},
+            "person_b": {"space": space, "person_id": 1},
+        }
+        conn.execute(
+            """
+            INSERT INTO review_queue(kind,payload_json,status,created_at)
+            VALUES ('merge',?,?,1)
+        """,
+            (json.dumps(payload), status),
+        )
+    db_helpers.commit()
+    assert not plan(live=True)["named_groups"]
+    assert [
+        r[0] for r in conn.execute("SELECT status FROM review_queue ORDER BY item_id")
+    ] == ["pending", "hidden"]
+    (warning,) = _warnings(conn, tmp_settings)
+    assert warning["details"]["person_a"]["space"] == "shared"
+
+
+def test_revalidation_distinguishes_pairs_and_accepts_reversed_order(
+    library, db_helpers, tmp_settings
+):
+    add, plan = library
+    for pid in (1, 2, 3):
+        add(pid, 5)
+    conn = db_helpers.conn
+    plan(live=True)
+    original = _warnings(conn, tmp_settings)
+    assert len(original) == 3
+    for warning in original:
+        payload = warning["details"]
+        reversed_pair = {"person_a": payload["person_b"], "person_b": payload["person_a"]}
+        conn.execute(
+            "UPDATE review_queue SET payload_json=? WHERE item_id=?",
+            (json.dumps(reversed_pair), warning["id"]),
+        )
+    db_helpers.commit()
+    plan(live=True)
+    assert _warnings(conn, tmp_settings) == original

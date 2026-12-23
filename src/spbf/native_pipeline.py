@@ -142,6 +142,14 @@ def _match(conn, settings, data, meta, labels, native, excluded, person_photos):
 
 
 def _key(kind, payload):
+    if kind in ("merge", "merge_named"):
+        pair = tuple(
+            sorted(
+                (payload[k]["space"], int(payload[k]["person_id"]))
+                for k in ("person_a", "person_b")
+            )
+        )
+        return kind, pair
     if kind == "new_person":
         return kind, tuple(sorted(payload.get("face_ids", [])))
     return (
@@ -185,6 +193,26 @@ def _invalidate(conn, spaces):
             (row["item_id"],),
         )
     return previous
+
+
+def _invalidate_merges(conn, spaces, previous):
+    """Refresh pending pairs atomically with the post-cleanup match."""
+    rows = conn.execute("""
+        SELECT item_id,kind,payload_json FROM review_queue
+        WHERE status='pending' AND kind IN ('merge','merge_named') ORDER BY item_id
+    """).fetchall()
+    for row in rows:
+        try:
+            key = _key(row["kind"], json.loads(row["payload_json"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(space in spaces for space, _ in key[1]):
+            continue
+        previous.setdefault(key, row["item_id"])
+        conn.execute(
+            "UPDATE review_queue SET status='superseded' WHERE item_id=? AND status='pending'",
+            (row["item_id"],),
+        )
 
 
 def _persist(conn, settings, result, previous):
@@ -573,6 +601,7 @@ def _phases(conn, settings, spaces, policy, client, persist):
     }
     _route_unknowns(fresh, labels)
     _continue_groups(conn, fresh, previous, settings, meta, projected)
+    _invalidate_merges(conn, spaces, previous)
     fresh_run = _persist(conn, settings, fresh, previous)
     # Calibration needs the original partition including the disputed examples.
     params = json.loads(
