@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import native_outliers, native_persistence
+from . import native_outliers, native_persistence, nonfaces
 from . import native_review as review
 from synopticon.cluster import crossref, graph
 from synopticon.db import store
@@ -280,7 +280,7 @@ def _simulate_cleanup(conn, planned, person_photos):
                 person_photos.discard((space, person, photo))
 
 
-def _recover(conn, client, space, policy):
+def _recover(conn, client, space, policy, excluded):
     """Finish only journaled native adds. Never replay a label dispute or direct assignment."""
     entries = []
     used = failed = 0
@@ -300,6 +300,8 @@ def _recover(conn, client, space, policy):
     ).fetchall()
     for row in rows:
         rid, fid, photo = row["review_id"], row["local_face_id"], row["photo_id"]
+        if fid in excluded:
+            continue
         faces = review._source_faces(conn, {"face_id": fid}, "assign", None)
         if not faces or faces[0][1:3] != (space, photo):
             continue
@@ -474,10 +476,12 @@ def _disputed_faces(conn, validation, spaces, meta):
 
 
 def _phases(conn, settings, spaces, policy, client, persist):
-    recovery = {space: _recover(conn, client, space, policy) for space in spaces}
-    _release_unwritten_assignments(conn, spaces)
     meta = crossref._load_face_meta(conn)
+    assessments, excluded = nonfaces.assess(conn, settings, spaces, meta)
+    recovery = {space: _recover(conn, client, space, policy, excluded) for space in spaces}
+    _release_unwritten_assignments(conn, spaces)
     labels, native, uncertain = _annotations(conn, settings, meta)
+    uncertain.update(excluded)
     data = _partition(conn, settings, spaces, meta, uncertain)
     person_photos = crossref._load_person_photos(conn)
     validation = _match(conn, settings, data, meta, labels, native, set(), person_photos)
@@ -506,6 +510,7 @@ def _phases(conn, settings, spaces, policy, client, persist):
         budget = replace(policy, max_writes=policy.max_writes - used)
         plans[space] = review.preview(conn, space, budget, run_id=run, candidates=candidates)
         plans[space]["max_writes"] = policy.max_writes
+        plans[space]["non_faces"] = assessments[space]
         if client is not None:
             stats[space] = review.process(
                 conn, client, space, budget, run_id=run, candidates=candidates
@@ -656,6 +661,8 @@ def calibrate_routing(conn, settings, space, policy):
     meta = crossref._load_face_meta(conn)
     labels, native, excluded = _annotations(conn, settings, meta)
     spaces = settings.nas.spaces
+    _, rejected = nonfaces.assess(conn, settings, spaces, meta)
+    excluded.update(rejected)
     data = _partition(conn, settings, spaces, meta, excluded)
     truth = {int(f): labels[f] for f in data[0] if f in labels}
     cohort_labels = {f: pk for f, pk in truth.items() if pk[0] == space}

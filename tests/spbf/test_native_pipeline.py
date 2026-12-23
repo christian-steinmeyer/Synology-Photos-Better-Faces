@@ -638,3 +638,85 @@ def test_disabled_winner_does_not_block_eligible_runner_up(account, tmp_settings
         account.conn, tmp_settings, [first, second]
     )
     assert winners == [second]
+
+
+def _assess_box(h, settings, photo, verdict):
+    from synopticon.db.annotation_assessments import assessment_version
+
+    settings.detection.validate_annotations = True
+    h.conn.execute("""
+        INSERT INTO annotation_assessments(
+            space,syno_face_id,photo_id,x1,y1,x2,y2,cache_key,indexed_time,filesize,
+            version,verdict,reason)
+        SELECT s.space,s.syno_face_id,s.photo_id,s.x1,s.y1,s.x2,s.y2,p.cache_key,
+               p.indexed_time,p.filesize,?,?,?
+        FROM syno_faces s JOIN photos p ON p.space=s.space AND p.id=s.photo_id
+        WHERE s.space=? AND s.photo_id=?
+    """, (assessment_version(settings), verdict, "Visual crop evidence", SPACE, photo))
+    h.commit()
+
+
+@pytest.mark.parametrize("verdict,action", [
+    ("high_confidence_non_face", "removal_candidate"),
+    ("uncertain", "ignore"),
+])
+def test_nonface_preview_and_quarantine(account, tmp_settings, db_helpers, verdict, action):
+    _assess_box(db_helpers, tmp_settings, 5, verdict)
+    assert account.run(live=False) == 0
+    plan = account.plan()
+    item = next(r for r in plan["non_faces"]["annotations"] if r["photo_id"] == 5)
+    assert item["action"] == action
+    assert item["syno_face_id"] == 105
+    assert item["local_face_ids"] == [5]
+    assert item["evidence"] == "Visual crop evidence"
+    assert all(f["local_face_id"] != 5 for f in plan["faces"])
+    assert not account.events
+    assert account.run(native_review=False) == 0
+    assert not account.events
+    assert not account.conn.execute("SELECT 1 FROM cluster_members WHERE face_id=5").fetchone()
+
+
+def test_nonface_without_detection_and_changed_source(account, tmp_settings, db_helpers):
+    h = db_helpers
+    h.insert_photo(SPACE, 8)
+    h.insert_syno_face(SPACE, 108, 8, 10, BOX)
+    _assess_box(h, tmp_settings, 8, "high_confidence_non_face")
+
+    def candidate():
+        account.run(live=False)
+        return next(r for r in account.plan()["non_faces"]["annotations"] if r["photo_id"] == 8)
+
+    item = candidate()
+    assert item["local_face_ids"] == []
+    assert item["outcome"] == "blocked_unverified_removal"
+    h.conn.execute("UPDATE photos SET cache_key='updated' WHERE id=8")
+    h.commit()
+    assert candidate()["action"] == "ignore"
+
+
+def test_nonface_blocks_interrupted_staging(partial_group, tmp_settings, db_helpers):
+    a = partial_group
+    a.client.interrupt = True
+    assert a.run() == 1
+    db_helpers.insert_syno_face(SPACE, 101, 1, 77, BOX)
+    _assess_box(db_helpers, tmp_settings, 1, "uncertain")
+    a.conn.execute("DELETE FROM spbf_native_retry")
+    a.conn.commit()
+    a.client.interrupt = False
+    assert a.run() == 0
+    assert a.calls == [("add", 1, 77), ("separate", 1)]
+    assert not any(e.get("recovery") for e in a.plan())
+
+
+def test_validation_keeps_usable_votes_and_unrelated_detections(account, tmp_settings, db_helpers):
+    h = db_helpers
+    for photo in range(1, 5):
+        _assess_box(h, tmp_settings, photo, "usable")
+    h.conn.execute("UPDATE annotation_assessments SET face_id=photo_id")
+    h.insert_syno_face(SPACE, 107, 7, 20, (.6, .6, .8, .8))
+    _assess_box(h, tmp_settings, 7, "high_confidence_non_face")
+    assert account.run(live=False) == 0
+    assert [(f["local_face_id"], f["mode"]) for f in account.plan()["faces"]] == [
+        (7, "auto_assign")
+    ]
+    assert not account.events

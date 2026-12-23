@@ -59,6 +59,19 @@ neighbor search without another photo scan. Only freshly computed proposals
 can run. Superseded pending suggestions no longer block a new match. Revalidated
 claims retain their retry history, and hidden decisions still suppress proposals.
 
+## Existing annotation evidence
+
+`SYNOPTICON_DETECTION__VALIDATE_ANNOTATIONS` defaults to false. When enabled,
+Synopticon assesses existing boxes during extraction. The headless preview's
+`non_faces` section lists withheld annotations, including boxes without local
+detections. Each entry identifies the photo, native face, person, box and
+visual evidence. A current high-confidence non-face can appear as a
+`removal_candidate`. Removal is blocked even with writes enabled.
+
+Uncertain, stale or unscanned annotations are ignored. Their associated
+detections cannot vote, enter native review or resume interrupted staging.
+Unrelated detections remain eligible. The preview consumes no write budget.
+
 ## Native Who's this? integration
 
 By default SPBF_WRITE_ENABLED=false. Native review requires both SPBF_WRITE_ENABLED=true and SPBF_NATIVE_REVIEW_ENABLED=true. For new annotations, the first face in an unnamed cluster is temporarily added to an existing staging person and separated with an empty name to create a native unnamed People group. Remaining faces are added directly to that new group. A pre-existing unnamed person is automatically selected as staging if available. Otherwise add staging_person_ids to the relevant SPBF_ACCOUNTS_JSON entry, e.g. `"staging_person_ids":{"personal":12345}`.
