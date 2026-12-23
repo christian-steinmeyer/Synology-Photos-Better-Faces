@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from synopticon import native_pipeline as pipeline
-from synopticon import native_review as review
+from spbf import native_pipeline as pipeline
+from spbf import native_review as review
 
 SPACE = "personal"
 BOX = (0.1, 0.1, 0.3, 0.3)
@@ -301,7 +301,7 @@ def test_hidden_dispute_cannot_return_as_outlier(account, tmp_settings):
 
 
 def test_staged_outlier_remains_in_calibration_partition_only(account, tmp_settings):
-    from synopticon import native_outliers
+    from spbf import native_outliers
 
     tmp_settings.crossref.min_labeled = 8
     tmp_settings.crossref.nearest_person_sim = 1.0

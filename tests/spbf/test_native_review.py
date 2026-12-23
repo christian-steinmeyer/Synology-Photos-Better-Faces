@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 import pytest
-from synopticon.native_review import Policy, _iou, _clip_bbox, _mode, _apply_unknown_face
+from spbf.native_review import Policy, _iou, _clip_bbox, _mode, _apply_unknown_face
 
 def test_requires_calibration(monkeypatch):
     monkeypatch.setenv("SPBF_AUTO_ASSIGN_ENABLED", "true")
@@ -27,7 +27,7 @@ def test_assignment_gate():
     assert _mode(row,Policy(auto_assign=True,calibrated=True)) == "auto_assign"
 
 def test_does_not_overwrite_existing_annotation(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     face=SimpleNamespace(face_id=7,person_id=123,name="Alice",bbox=SimpleNamespace(as_tuple=lambda:(.1,.1,.3,.3)))
     monkeypatch.setattr(nr.foto,"list_item_faces",lambda *a:[face])
     class Conn:
@@ -38,7 +38,7 @@ def test_does_not_overwrite_existing_annotation(monkeypatch):
 
 def test_native_unnamed_group_and_retry(monkeypatch):
     import sqlite3
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE audit_log(id INTEGER PRIMARY KEY, ts INT, action TEXT, api TEXT, params_json TEXT, response_json TEXT, success INT, review_item_id INT)")
@@ -89,7 +89,7 @@ def test_native_unnamed_group_and_retry(monkeypatch):
 
 def test_recovery_after_successful_add_before_ack(monkeypatch):
     import sqlite3
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE audit_log(id INTEGER PRIMARY KEY, ts INT, action TEXT, api TEXT, params_json TEXT, response_json TEXT, success INT, review_item_id INT)")
@@ -116,7 +116,7 @@ def test_recovery_after_successful_add_before_ack(monkeypatch):
 
 def _recovery_case(monkeypatch, state, staged_on, face_person, staging):
     import sqlite3
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE audit_log(id INTEGER PRIMARY KEY, ts INT, action TEXT, api TEXT, params_json TEXT, response_json TEXT, success INT, review_item_id INT)")
@@ -170,7 +170,7 @@ def test_staged_face_moved_by_someone_else_needs_review(monkeypatch):
 
 def test_unassigned_face_is_not_taken_for_staged_without_staging(monkeypatch):
     import sqlite3
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     nr._journal(conn)
@@ -184,7 +184,7 @@ def test_unassigned_face_is_not_taken_for_staged_without_staging(monkeypatch):
 
 def test_cluster_resolved_from_a_surviving_exemplar():
     import sqlite3
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE photos (id INTEGER, space TEXT, width INTEGER, height INTEGER, deleted INTEGER)")
@@ -200,7 +200,7 @@ def test_cluster_resolved_from_a_surviving_exemplar():
 
 def test_edge_detections_are_clipped_not_fatal():
     import sqlite3
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE photos (id INTEGER, space TEXT, width INTEGER, height INTEGER, deleted INTEGER)")
@@ -227,7 +227,7 @@ def _queue_db():
 
 
 def test_multispace_group_completion_and_ids(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     monkeypatch.setattr(nr.foto, "get_person", lambda c, sp, pid: SimpleNamespace(id=pid, name=""))
     conn = _queue_db()
     conn.execute("INSERT INTO review_queue VALUES (1,'new_person','pending','{}',NULL,1,NULL)")
@@ -259,7 +259,7 @@ def test_multispace_group_completion_and_ids(monkeypatch):
 
 
 def test_established_group_continues_without_staging(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     monkeypatch.setattr(nr.foto, "get_person", lambda c, sp, pid: SimpleNamespace(id=pid, name=""))
     conn = _queue_db()
     conn.execute("INSERT INTO review_queue VALUES (1,'new_person','pending','{}',NULL,1,NULL)")
@@ -284,7 +284,7 @@ def test_established_group_continues_without_staging(monkeypatch):
 
 def test_persistent_failures_do_not_starve_queue(monkeypatch):
     import json
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _queue_db()
     for i in range(1, 5):
         payload = json.dumps({"face_id": i, "space": "personal"})
@@ -316,7 +316,7 @@ def test_persistent_failures_do_not_starve_queue(monkeypatch):
 
 def test_deferred_row_retried_after_backoff(monkeypatch):
     import json
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _queue_db()
     payload = json.dumps({"face_id": 1, "space": "personal"})
     conn.execute("INSERT INTO review_queue VALUES (1,'low_confidence','pending',?,.1,1,NULL)",
@@ -346,7 +346,7 @@ def test_deferred_row_retried_after_backoff(monkeypatch):
 
 def _preview_queue(monkeypatch):
     import json
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _queue_db()
     conn.execute("CREATE TABLE cluster_runs(run_id INTEGER)")
     for row in [(1, "new_person", {"face_ids": [11, 12, 13]}, None),
@@ -368,7 +368,7 @@ def _planned(result):
 
 
 def test_preview_lists_each_face_with_every_switch_off(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _preview_queue(monkeypatch)
     result = nr.preview(conn, "personal", nr.Policy(max_writes=3))
     assert _planned(result) == [
@@ -395,7 +395,7 @@ def test_preview_lists_each_face_with_every_switch_off(monkeypatch):
 
 
 def test_preview_follows_the_switches_that_are_on(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _preview_queue(monkeypatch)
     nr._journal(conn)
     nr._save_group(conn, 1, "personal", 91)
@@ -414,7 +414,7 @@ def test_preview_follows_the_switches_that_are_on(monkeypatch):
 
 
 def test_preview_budget_goes_first_to_faces_the_switches_allow(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _preview_queue(monkeypatch)
     policy = nr.Policy(write=True, auto_assign=True, calibrated=True, max_writes=1)
     planned = _planned(nr.preview(conn, "personal", policy))
@@ -425,7 +425,7 @@ def test_preview_budget_goes_first_to_faces_the_switches_allow(monkeypatch):
 def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypatch, tmp_settings, db_helpers):
     import json
     from synopticon import config
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     h = db_helpers
     h.insert_person("personal", 42, "Alice")
     for photo in range(4):
@@ -457,7 +457,7 @@ def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypat
 
 
 def test_run_without_write_switch_writes_nothing(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _preview_queue(monkeypatch)
 
     def no_write(*a, **k):
@@ -471,7 +471,7 @@ def test_run_without_write_switch_writes_nothing(monkeypatch):
 
 def test_report_omits_retries_of_settled_proposals(tmp_path):
     import json
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     conn = _queue_db()
     conn.execute("CREATE TABLE faces (face_id INTEGER, space TEXT, photo_id INTEGER, "
                  "detector TEXT, det_score REAL)")
@@ -490,7 +490,7 @@ def _review_library(monkeypatch):
     """An isolated account with real local queries and an in-memory Photos API."""
     import json
     import struct
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
 
     conn = _queue_db()
     conn.executescript("""
@@ -564,7 +564,7 @@ def _review_library(monkeypatch):
 
 
 def test_review_complete_link_across_runs_and_preview(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
     lib = _review_library(monkeypatch)
     lib.queue(1)
     lib.queue(2, (.8, .6), kind="low_confidence")
@@ -629,7 +629,7 @@ def test_new_person_stays_proposal_scoped_and_face_is_not_reused(monkeypatch):
 
 
 def test_interrupted_direct_add_never_separates_named_face(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
 
     lib = _review_library(monkeypatch)
     lib.queue(1)
@@ -652,7 +652,7 @@ def test_interrupted_direct_add_never_separates_named_face(monkeypatch):
 
 
 def test_distinct_action_pool_and_changed_evidence(monkeypatch):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
 
     lib = _review_library(monkeypatch)
     lib.queue(1)
@@ -670,7 +670,7 @@ def test_distinct_action_pool_and_changed_evidence(monkeypatch):
 @pytest.fixture
 def disagreements(monkeypatch):
     import json
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
 
     lib = _review_library(monkeypatch)
     for fid in (1, 2):
@@ -690,7 +690,7 @@ def disagreements(monkeypatch):
 
 
 def test_disagreement_opt_in_preview_budget_and_human_edit(disagreements):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
 
     lib = disagreements
     first, second = nr.preview(lib.conn, "personal", Policy())["faces"]
@@ -754,7 +754,7 @@ def test_disagreement_interrupted_move_is_never_replayed(disagreements, monkeypa
 
 
 def test_conflicting_predictions_do_not_compete_by_queue_order(disagreements):
-    from synopticon import native_review as nr
+    from spbf import native_review as nr
 
     lib = disagreements
     lib.conn.execute("""

@@ -10,9 +10,9 @@ import numpy as np
 
 from . import native_outliers, native_persistence
 from . import native_review as review
-from .cluster import crossref, graph
-from .db import store
-from .syno import foto
+from synopticon.cluster import crossref, graph
+from synopticon.db import store
+from synopticon.syno import foto
 
 LOG = logging.getLogger("spbf.pipeline")
 

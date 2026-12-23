@@ -18,7 +18,8 @@ from typing import Iterable
 
 import numpy as np
 
-from synopticon import audit, native_outliers
+from synopticon import audit
+from . import native_outliers
 from synopticon.db import store
 from synopticon.syno import foto
 from synopticon.syno.client import QuotedString, SynoClient
@@ -1100,7 +1101,7 @@ def main(argv=None) -> int:
             print(json.dumps({"account": Path(settings.storage.data_dir).name, "space": args.space,
                               "thresholds": asdict(rule), "metrics": metrics}, sort_keys=True))
             return 0
-        from synopticon.native_pipeline import invoke
+        from spbf.native_pipeline import invoke
 
         policy = Policy.from_env(require_calibration=args.command == "run")
         spaces = [args.space] if args.space else settings.nas.spaces

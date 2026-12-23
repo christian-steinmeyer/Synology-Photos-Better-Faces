@@ -6,7 +6,7 @@ import os
 
 import numpy as np
 
-from .cluster import crossref, graph
+from synopticon.cluster import crossref, graph
 
 
 @dataclass(frozen=True)
@@ -75,7 +75,7 @@ def _select(run, space, rule, cohesion, ids, vectors, labels, native, names, sco
 
 def discover(conn, settings, space, rule, *, calibrate=False):
     if settings is None:
-        from .config import load_settings
+        from synopticon.config import load_settings
         settings = load_settings()
     run = conn.execute("SELECT MAX(run_id) FROM cluster_runs").fetchone()[0]
     if run is None:
@@ -119,7 +119,7 @@ def discover(conn, settings, space, rule, *, calibrate=False):
         covered.update(fid for fid, sid in native.items() if sid in covered_native)
         return select(labels, clusters, covered)
 
-    from .eval.corruption import MODES, _photos_after, corrupt
+    from synopticon.eval.corruption import MODES, _photos_after, corrupt
 
     # Hold the embedding partition fixed, but recompute mappings and competing
     # reassignments after injecting errors so clean labels cannot leak through.

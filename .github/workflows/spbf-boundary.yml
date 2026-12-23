@@ -1,0 +1,42 @@
+name: Headless changes
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+permissions:
+  contents: read
+jobs:
+  boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check upstream ownership
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'upstream-sync') }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base=$(git merge-base "$BASE" "$HEAD_SHA")
+          if git cat-file -e "$base:src/spbf/__init__.py" 2>/dev/null; then
+            git diff --exit-code --name-status --no-renames "$base" "$HEAD_SHA" -- src/synopticon/
+          else
+            # The migration may only remove the five sidecar modules.
+            git diff --name-status --no-renames "$base" "$HEAD_SHA" -- src/synopticon/ |
+              awk -F '\t' '$1 != "D" || $2 !~ /^src\/synopticon\/(headless|native_(outliers|persistence|pipeline|review))\.py$/ { print; bad=1 } END { exit bad }'
+          fi
+        shell: bash
+  sidecar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      - name: Install and test the headless package
+        run: |
+          uv sync --frozen --python 3.11 --extra cpu --extra faiss
+          uv pip install --no-deps ./src/spbf
+          .venv/bin/python -m spbf.headless --help
+          .venv/bin/python -m pytest tests/spbf

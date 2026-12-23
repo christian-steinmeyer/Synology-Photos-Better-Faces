@@ -140,10 +140,10 @@ def run_pipeline(accounts: list[dict[str, Any]], *, data_root: Path, extract_lim
                                env=env, check=True)
                 LOG.info("account=%s command=%s completed", account["id"], command[0])
             result = subprocess.run(
-                [sys.executable, "-m", "synopticon.native_review", "run"], env=env, check=False,
+                [sys.executable, "-m", "spbf.native_review", "run"], env=env, check=False,
             )
             subprocess.run(
-                [sys.executable, "-m", "synopticon.native_review", "report"],
+                [sys.executable, "-m", "spbf.native_review", "report"],
                 env=env, check=True,
             )
             if result.returncode:
@@ -191,12 +191,12 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.run([sys.executable, "-m", "synopticon", "eval", "holdout"],
                                env=env, check=True)
             elif args.command == "preview":
-                subprocess.run([sys.executable, "-m", "synopticon.native_review", "preview"],
+                subprocess.run([sys.executable, "-m", "spbf.native_review", "preview"],
                                env=env, check=True)
             else:
                 for sp in account["spaces"]:
                     subprocess.run(
-                        [sys.executable, "-m", "synopticon.native_review",
+                        [sys.executable, "-m", "spbf.native_review",
                          args.command, "--space", sp], env=env, check=True,
                     )
         return 0

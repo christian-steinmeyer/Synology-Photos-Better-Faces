@@ -2,10 +2,10 @@
 
 import json
 
-from .cluster import crossref
-from .config import Settings
-from .db import Connection, store
-from .progress import get_emitter
+from synopticon.cluster import crossref
+from synopticon.config import Settings
+from synopticon.db import Connection, store
+from synopticon.progress import get_emitter
 
 
 def persist_clustering(conn: Connection, settings: Settings, result: crossref.ClusterResult) -> int:
