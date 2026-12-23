@@ -40,3 +40,14 @@ jobs:
           uv pip install --no-deps ./src/spbf
           .venv/bin/python -m spbf.headless --help
           .venv/bin/python -m pytest tests/spbf
+  release-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --prefix .github/spbf-release
+      - run: node --test .github/spbf-release/release.test.mjs

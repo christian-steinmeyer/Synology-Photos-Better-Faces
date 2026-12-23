@@ -2,6 +2,25 @@
 
 No companion UI, ports, reverse proxy, or login. Recognition uses the upstream Synopticon sync, detection, embeddings, and clustering engine. Only native Synology Photos People albums are used for reviewing newly discovered people and optional identity disagreements.
 
+## Choosing an image for the NAS
+
+Each [Better Faces release](https://github.com/christian-steinmeyer/Synology-Photos-Better-Faces/releases)
+includes a Compose `image` line and the GHCR digest. A release named
+`spbf-1.0.0`, for example, uses
+`ghcr.io/christian-steinmeyer/synology-photos-better-faces:1.0.0`.
+A version pin keeps the NAS on that release until its image reference changes.
+`:latest` follows releases. The existing `:cpu` tag follows successful CPU
+builds on `main`, including builds without a release. All three are CPU images.
+
+Better Faces versions are independent of Synopticon versions. On `main`,
+semantic-release treats fixes as patches, features as minor releases and
+breaking changes as major releases. A GitHub **Sync fork** merge from
+`fdebijl:main` contributes one release note. The largest change across the
+imported conventional commits, the Synopticon version increase in
+`pyproject.toml`, and Better Faces commits determines the bump. For example,
+a Synopticon update from 0.29.0 to 0.30.0 triggers at least a minor release.
+Documentation alone leaves the release version unchanged.
+
 ## Configure and deploy
 
 1. On your Disk Station, open Container Manager, create a new Project and choose a project folder on persistent storage, e.g. /volume1/docker/better-faces.
