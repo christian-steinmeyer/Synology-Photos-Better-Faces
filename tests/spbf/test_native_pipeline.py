@@ -720,3 +720,23 @@ def test_validation_keeps_usable_votes_and_unrelated_detections(account, tmp_set
         (7, "auto_assign")
     ]
     assert not account.events
+
+
+def test_outlier_calibration_rechecks_saved_cluster_evidence(account, tmp_settings, db_helpers):
+    from spbf.native_outliers import Thresholds, discover
+
+    h = db_helpers
+    for photo in range(1, 7):
+        _assess_box(h, tmp_settings, photo, "usable")
+    h.conn.execute("UPDATE annotation_assessments SET face_id=photo_id")
+    h.commit()
+    assert account.run(native_review=False, auto_assign=False, reassign_review=False) == 0
+
+    def pool_sizes():
+        metrics = discover(h.conn, tmp_settings, SPACE, Thresholds(), calibrate=True)
+        return {m["correct"] + m["corrupted"] for m in metrics.values()}
+
+    assert pool_sizes() == {6}
+    h.conn.execute("UPDATE annotation_assessments SET verdict='uncertain' WHERE face_id=1")
+    assert pool_sizes() == {1}
+    assert not account.events
