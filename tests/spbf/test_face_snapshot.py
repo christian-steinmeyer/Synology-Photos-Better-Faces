@@ -79,3 +79,44 @@ def test_reject_unconfigured_space(monkeypatch, tmp_path):
 def test_missing_list_is_not_an_empty_photo():
     with pytest.raises(TypeError, match="Missing face list"):
         snapshot(client_with(None), "test", "personal", 7, [10])
+
+
+def pair_client(count=1, name="Target", final="Target"):
+    source = {"list": [{"id": 7, "name": "", "item_count": count}]}
+    target = {"list": [{"id": 8, "name": name, "item_count": 1}]}
+    client = Mock()
+    client.call.side_effect = [
+        source,
+        target,
+        {"list": [{"id": 10}]},
+        {"list": [face(1), face(2), {**face(3), "person_id": 8}]},
+        source,
+        {"list": [{"id": 8, "name": final, "item_count": 1}]},
+    ]
+    return client
+
+
+def test_pair_counts_distinct_photos_and_preserves_every_box():
+    client = pair_client()
+    rows = snapshot(client, "test", "personal", 7, [10], target_id=8)
+    assert [(r["role"], r["named"]) for r in rows[:2]] == [
+        ("source", False),
+        ("target", True),
+    ]
+    assert [r["person_id"] for r in rows[3:]] == [7, 7, 8]
+    assert all(c.args[1] in {"get", "list_face"} for c in client.call.call_args_list)
+    assert "Target" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"count": 2}, "coverage"),
+        ({"count": None}, "coverage"),
+        ({"name": ""}, "no longer named"),
+        ({"final": "Changed"}, "changed during"),
+    ],
+)
+def test_pair_rejects_incomplete_or_unstable_groups(kwargs, error):
+    with pytest.raises(ValueError, match=error):
+        snapshot(pair_client(**kwargs), "test", "personal", 7, [10], target_id=8)

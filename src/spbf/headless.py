@@ -170,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     snapshot.add_argument("space", choices=["personal", "shared"])
     snapshot.add_argument("person_id", type=int)
     snapshot.add_argument("photo_ids", nargs="+", type=int)
+    snapshot.add_argument("--target-person-id", type=int, help="audit both groups and require full photo coverage")
     exec_parser = commands.add_parser(
         "exec", help="run one synopticon command that never writes to the NAS, as one account")
     exec_parser.add_argument("account")
@@ -189,9 +190,14 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("space unavailable for this account")
             if min(args.person_id, *args.photo_ids) <= 0:
                 parser.error("expected positive person and photo IDs")
+            target = args.target_person_id
+            if target is not None and (target <= 0 or target == args.person_id):
+                parser.error("expected a distinct positive target person ID")
             return subprocess.run(
                 [sys.executable, "-m", "spbf.face_snapshot", args.account, args.space,
-                 str(args.person_id), *map(str, args.photo_ids)], env=env, check=False,
+                 str(args.person_id), *map(str, args.photo_ids),
+                 *([] if target is None else ["--target-person-id", str(target)])],
+                env=env, check=False,
             ).returncode
         return subprocess.run([sys.executable, "-m", "synopticon", args.child, *args.args],
                               env=env, check=False).returncode
