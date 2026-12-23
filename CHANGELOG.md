@@ -10,8 +10,14 @@ Dependency bumps are left out unless they change behaviour.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-22
+
 ### Fixed
 
+- A failed job could occasionally finish in the GUI without showing its error message.
+- The "Hide …" toggles on the review page now load the whole queue, so the page no longer looks empty
+  while matching items sit further down. Scrolling after deciding items also no longer skips some of
+  the queue.
 - Group faces no longer suggests the same person for two faces in one photo, and Apply refuses a
   reassign that would tag someone a second time on a photo. Such an item is now marked failed
   instead of being written. Photos where a person was already tagged twice need fixing by hand in
@@ -30,6 +36,21 @@ Dependency bumps are left out unless they change behaviour.
   stops low-confidence suggestions for them and `skip` stops all suggestions that tag or move a face
   to them; the default `suggest` keeps today's behaviour. Merges are not affected. The review page
   also has a "Hide suggestions for hidden people" toggle. (#208)
+
+- Deduplicate photos on the Utilities page now warns you when some photos have not been hashed yet,
+  since duplicates among those can be missed.
+
+- Detect faces can now check the face boxes Synology drew before their names are used to identify
+  people in other photos, for libraries where Synology often tags objects or pets as people. Off by
+  default (`[detection] validate_annotations`); expect fewer suggestions with it on, and none or few
+  until the checks finish. `synopticon annotation-assessments` lists the result for each box. (#191)
+
+- The Utilities page can unhide a person in Synology Photos by their person ID. (#194)
+
+### Changed
+
+- Review cards now label their buttons Correct and Incorrect instead of a check and a cross, and
+  lay the actions out in an even two-column grid.
 
 ## [0.28.0] - 2026-12-10
 
@@ -397,7 +418,8 @@ First tagged release.
 - Writeback no longer mixed up the two people in a merge.
 - Running out of video memory in the CUDA pipeline.
 
-[Unreleased]: https://github.com/fdebijl/synopticon/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/fdebijl/synopticon/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/fdebijl/synopticon/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/fdebijl/synopticon/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/fdebijl/synopticon/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/fdebijl/synopticon/compare/v0.25.0...v0.26.0
