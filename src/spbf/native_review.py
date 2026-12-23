@@ -7,7 +7,7 @@ the-browser but undocumented Synology Photos HTTP APIs, never Synology's DB.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
 import logging
 import math
@@ -19,7 +19,7 @@ from typing import Iterable
 import numpy as np
 
 from synopticon import audit
-from . import native_outliers
+from . import native_outliers, routing
 from synopticon.db import store
 from synopticon.syno import foto
 from synopticon.syno.client import QuotedString, SynoClient
@@ -43,7 +43,7 @@ class Policy:
     native_review: bool = False
     auto_assign: bool = False
     calibrated: bool = False
-    min_similarity: float = 0.90
+    assignment_floors: dict[str, float] = field(default_factory=dict)
     max_writes: int = 20
     max_faces_per_group: int = 200
     reassign_review: bool = False
@@ -60,12 +60,10 @@ class Policy:
         result = cls(
             outliers=native_outliers.Thresholds.from_env(),
             **{attr: flag(name) for attr, name in SWITCHES.items()},
-            min_similarity=float(os.getenv("SPBF_MIN_SIMILARITY", "0.90")),
+            assignment_floors=routing.validate(json.loads(os.getenv("SPBF_ASSIGNMENT_FLOORS", "{}"))),
             max_writes=int(os.getenv("SPBF_MAX_WRITES", "20")),
             max_faces_per_group=int(os.getenv("SPBF_MAX_GROUP_FACES", "200")),
         )
-        if not 0.0 <= result.min_similarity <= 1.0:
-            raise ValueError("SPBF_MIN_SIMILARITY must lie in [0, 1]")
         if result.max_writes < 1 or result.max_faces_per_group < 1:
             raise ValueError("Write limits must be positive")
         if require_calibration and result.auto_assign and not result.calibrated:
@@ -322,7 +320,7 @@ def _source_faces(conn, payload: dict, kind: str, run_id: int | None):
         cluster = (conn.execute(f"""
             SELECT cluster_id FROM cluster_members
             WHERE run_id=? AND face_id IN ({marks}) LIMIT 1
-        """, (run_id, *ids)).fetchone() if run_id is not None else None)
+        """, (run_id, *ids)).fetchone() if run_id is not None and not payload.get("singleton") else None)
         if cluster:
             ids = [int(r["face_id"]) for r in conn.execute("""
                 SELECT face_id FROM cluster_members WHERE run_id=? AND cluster_id=?
@@ -515,16 +513,22 @@ def _direct_assign(conn, client, review_id, local_id, space, photo_id, bbox, per
     _note(conn, review_id, local_id, space, photo_id, result.face_id, person_id, "complete")
 
 
-def _similar_enough(row, policy: Policy) -> bool:
-    # A mean embedding similarity is NOT a probability or a calibration.
-    return (row["kind"] in ASSIGN_KINDS and row["confidence"] is not None
-            and float(row["confidence"]) >= policy.min_similarity)
+def _decision(row, policy):
+    if row["kind"] not in ASSIGN_KINDS:
+        return {"auto_assign_eligible": False, "reason": row["kind"]}
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, ValueError):
+        payload = None
+    if not isinstance(payload, dict):
+        return {"auto_assign_eligible": False, "reason": "invalid_payload"}
+    return routing.prediction(payload, row["confidence"], policy.assignment_floors)
 
 
 def _mode(row, policy: Policy) -> str | None:
     if row["kind"] == "reassign":
         return "reassign_review" if policy.native_review and policy.reassign_review else None
-    if policy.auto_assign and policy.calibrated and _similar_enough(row, policy):
+    if policy.auto_assign and policy.calibrated and _decision(row, policy)["auto_assign_eligible"]:
         return "auto_assign"
     return "unnamed_group" if policy.native_review else None
 
@@ -934,7 +938,7 @@ def _plan(conn, space: str, policy: Policy, run_id=None) -> dict[int, list[dict]
         row_id = int(row["item_id"])
         entry = {"review_id": row_id, "kind": row["kind"], "space": space, "mode": mode,
                  "confidence": row["confidence"],
-                 "auto_assign_eligible": _similar_enough(row, policy),
+                 **_decision(row, policy),
                  "photo_id": None, "local_face_id": None, "target": None}
         try:
             found = _proposal_faces(conn, row, space)
@@ -945,6 +949,8 @@ def _plan(conn, space: str, policy: Policy, run_id=None) -> dict[int, list[dict]
                 if not all_faces:
                     plan[row_id] = [{**entry, "outcome": "no_surviving_face"}]
                 continue
+            if entry["auto_assign_eligible"] and mode != "auto_assign":
+                entry["reason"] = "automatic_assignment_disabled"
             if mode == "reassign_review":
                 entry["source"] = {"person_id": payload["from_person_id"],
                                    "face_id": payload["syno_face_id"]}
@@ -1027,7 +1033,7 @@ def preview(conn, space: str, policy: Policy, settings=None, *, run_id=None,
              for entry in allowed.get(review_id, entries)]
     return {"space": space,
             "switches": {name: getattr(policy, attr) for attr, name in SWITCHES.items()},
-            "min_similarity": policy.min_similarity, "max_writes": policy.max_writes,
+            "assignment_floors": policy.assignment_floors, "max_writes": policy.max_writes,
             "max_group_faces": policy.max_faces_per_group,
             "summary": _summary(faces), "faces": faces}
 
@@ -1083,7 +1089,7 @@ def main(argv=None) -> int:
     import argparse
     from synopticon.config import load_settings
     parser = argparse.ArgumentParser(description="Native Synology Photos headless writer")
-    parser.add_argument("command", choices=["run", "preview", "report", "calibrate-outliers"])
+    parser.add_argument("command", choices=["run", "preview", "report", "calibrate-outliers", "calibrate-routing"])
     parser.add_argument("--space", choices=["personal", "shared"])
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1107,6 +1113,14 @@ def main(argv=None) -> int:
         spaces = [args.space] if args.space else settings.nas.spaces
         if not set(spaces).issubset(settings.nas.spaces):
             parser.error("space is not configured for this account")
+        if args.command == "calibrate-routing":
+            from .native_pipeline import calibrate_routing
+            _journal(conn)
+            for space in spaces:
+                metrics = calibrate_routing(conn, settings, space, policy)
+                print(json.dumps({"account": Path(settings.storage.data_dir).name,
+                                  "space": space, "metrics": metrics}, sort_keys=True))
+            return 0
         if args.command == "run" and policy.write and (
                 policy.native_review or policy.auto_assign or policy.outlier_review):
             with SynoClient(settings, conn) as client:

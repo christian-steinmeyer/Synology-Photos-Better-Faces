@@ -11,6 +11,8 @@ import sys
 import time
 from typing import Any
 
+from . import routing
+
 LOG = logging.getLogger("spbf.headless")
 VALID_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 VALID_ENV = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -71,6 +73,7 @@ def load_accounts(path: Path | None = None) -> list[dict[str, Any]]:
         # principal may access both spaces but state remains scoped by account.
         if not os.environ.get(secret_env):
             raise ValueError(f"Account {account_id}: missing password environment variable {secret_env}")
+        floors = routing.validate(entry.get("assignment_floors", {}))
         staging = entry.get("staging_person_ids", {})
         if not isinstance(staging, dict) or any(
             k not in VALID_SPACES or type(v) is not int or v <= 0 for k, v in staging.items()
@@ -81,7 +84,7 @@ def load_accounts(path: Path | None = None) -> list[dict[str, Any]]:
             raise ValueError(f"Account {account_id}: invalid otp_env")
         shared_count += int("shared" in spaces)
         result.append(dict(id=account_id, username=username, password_env=secret_env,
-                           spaces=spaces, staging_person_ids=staging, otp_env=otp_env))
+                           spaces=spaces, assignment_floors=floors, staging_person_ids=staging, otp_env=otp_env))
     if shared_count > 1:
         raise ValueError("Configure Shared Space for only one account")
     return result
@@ -103,6 +106,7 @@ def account_environment(account: dict[str, Any], accounts: list[dict[str, Any]],
     home = data_root / account["id"]
     home.mkdir(parents=True, exist_ok=True)
     env.update({
+        "SPBF_ASSIGNMENT_FLOORS": json.dumps(account.get("assignment_floors", {})),
         "SYNOPTICON_NAS__ACCOUNT": account["username"],
         "SYNOPTICON_NAS__PASSWORD": os.environ[account["password_env"]],
         "SYNOPTICON_NAS__SPACES": json.dumps(account["spaces"]),
@@ -159,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Headless multi-account Synopticon")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers"):
+    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing"):
         commands.add_parser(name)
     exec_parser = commands.add_parser(
         "exec", help="run one synopticon command that never writes to the NAS, as one account")
@@ -181,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")
         return 0
-    if args.command in ("check", "evaluate", "preview", "calibrate-outliers"):
+    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing"):
         for account in accounts:
             env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":

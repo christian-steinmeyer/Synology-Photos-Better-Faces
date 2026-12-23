@@ -195,3 +195,21 @@ def test_failures_do_not_skip_other_accounts_or_spaces(tmp_path, monkeypatch):
         ["spbf.native_review", "run"],
         ["spbf.native_review", "report"],
     ]
+
+
+def test_assignment_floors_are_account_local(tmp_path, monkeypatch):
+    from spbf.headless import account_environment
+    entries = _two_accounts_with_codes(monkeypatch)
+    floors = {"personal:nearest:scrfd": .98}
+    entries[0]["assignment_floors"] = floors
+    monkeypatch.setenv("SPBF_ASSIGNMENT_FLOORS", json.dumps(floors))
+    for account, expected in zip(entries, [floors, {}]):
+        env = account_environment(account, entries, data_root=tmp_path)
+        assert json.loads(env["SPBF_ASSIGNMENT_FLOORS"]) == expected
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.01, "0.95", float("nan")])
+def test_invalid_assignment_floor(value):
+    from spbf.routing import validate
+    with pytest.raises(ValueError, match="assignment_floors"):
+        validate({"personal:cluster:scrfd": value})
