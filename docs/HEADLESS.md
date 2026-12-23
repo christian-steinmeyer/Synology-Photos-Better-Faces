@@ -157,7 +157,7 @@ It writes data/<account-id>/spbf-preview-<space>.json, one entry per face:
 - `target`: a person, an existing unnamed group,
   or `new_group` (later proposals joining a planned group include
   `seed_review_id`). Existing targets are provisional until checked live;
-- `confidence` and whether it reaches SPBF_MIN_SIMILARITY (`auto_assign_eligible`);
+- `confidence` and the prediction route, detector, similarity floor and routing reason;
 - `blocked_by`: the switches still off for its mode;
 - `outcome`: `write`, or why a run would not write it:
   `write_budget`, `group_limit`, `group_limit_or_conflict`, `retry_backoff`, `no_surviving_face` or `error`.
@@ -167,7 +167,22 @@ The summary counts outcomes per mode, which is also logged, and per unnamed grou
 
 ## Calibrated automatic assignment
 
-Enable SPBF_AUTO_ASSIGN_ENABLED=true only alongside SPBF_CALIBRATION_APPROVED=true, after evaluating identity precision against your own labeled holdout. `preview` shows which faces SPBF_MIN_SIMILARITY would auto-assign before you approve. SPBF_MIN_SIMILARITY is an embedding similarity, NOT a calibrated probability. Auto assignment never changes an existing label.
+Automatic assignment requires the master write switch, `SPBF_AUTO_ASSIGN_ENABLED`,
+`SPBF_CALIBRATION_APPROVED` and a matching similarity floor in the account's
+`assignment_floors` object. Keys have the form `space:route:detector`, such as
+`personal:cluster:scrfd` or `shared:nearest:scrfd`. Values are cosine similarity
+thresholds from 0 to 1. The former global `SPBF_MIN_SIMILARITY` has no effect.
+Missing floors and below-threshold predictions go to native review when enabled.
+An isolated valid detection can receive its own unnamed group. The preview
+lists weak detections and ambiguous boxes separately in `skipped_detections`.
+
+`calibrate-routing` reports offline results per account, space, detector and
+prediction method. It masks a reproducible sample of labels for people with
+at least three eligible examples. Precision is the fraction of accepted
+predictions matching the hidden label, or null when none qualify. Coverage is
+the fraction of that detector's held-out faces accepted by the route.
+Existing labels may contain mistakes. The report has no age or lookalike
+labels and never enables a route.
 
 Merge proposals and weak detections are exported to
 `data/<account-id>/spbf-issues.json`. Skipped disagreements do not create

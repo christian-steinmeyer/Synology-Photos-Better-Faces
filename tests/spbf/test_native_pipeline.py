@@ -88,6 +88,7 @@ def account(db_helpers, tmp_settings, monkeypatch):
             "reassign_review": True,
             "auto_assign": True,
             "calibrated": True,
+            "assignment_floors": {"personal:cluster:scrfd": .9},
         }
         options.update(kwargs)
         return pipeline.invoke(
@@ -284,7 +285,11 @@ def test_outlier_only_path_with_no_replacement(account, tmp_settings):
 def test_stale_synced_boxes_cannot_supply_votes(account):
     account.conn.execute("UPDATE photos SET synced_at=synced_at+1000 WHERE id<7")
     account.conn.commit()
-    assert account.run() == 0
+    assert account.run(live=False) == 0
+    assert [(e["local_face_id"], e["mode"]) for e in account.plan()["faces"]] == [
+        (7, "unnamed_group")
+    ]
+    assert account.run(native_review=False) == 0
     assert not account.events
 
 
@@ -295,7 +300,7 @@ def test_hidden_dispute_cannot_return_as_outlier(account, tmp_settings):
     account.conn.execute("UPDATE review_queue SET kind='reassign'")
     account.conn.commit()
     assert (
-        account.run(outlier_review=True, outliers=replace(review.Policy().outliers, retain=1)) == 0
+        account.run(native_review=False, outlier_review=True, outliers=replace(review.Policy().outliers, retain=1)) == 0
     )
     assert not account.events
 
@@ -534,3 +539,102 @@ def test_preview_projects_successful_recovery_within_budget(partial_group, budge
     assert a.run(budget=budget) == 0
     assert [(e["local_face_id"], e["outcome"]) for e in a.plan()] == expected
     assert len(a.calls) == 2 + budget
+
+
+def test_unvalidated_prediction_goes_to_review(account):
+    account.run(live=False, assignment_floors={"personal:nearest:scrfd": .8})
+    face = next(f for f in account.plan()["faces"] if f["local_face_id"] == 7)
+    assert face["mode"] == "unnamed_group"
+    assert face["reason"] == "unvalidated_route"
+    assert face["route"] == "cluster"
+    assert face["detector"] == "scrfd"
+
+
+def test_weak_detection_explained(account):
+    account.conn.execute("UPDATE faces SET det_score=.01 WHERE face_id=7")
+    account.conn.commit()
+    account.run(live=False)
+    assert account.plan()["skipped_detections"][0]["reason"] == "weak_detection"
+    assert all(f["local_face_id"] != 7 for f in account.plan()["faces"])
+
+
+def test_route_holdout(account, tmp_settings):
+    review._journal(account.conn)
+    metrics = pipeline.calibrate_routing(account.conn, tmp_settings, SPACE, review.Policy())
+    cluster, nearest = [row for row in metrics if row["floor"] == .9]
+    assert cluster["masked"] == cluster["accepted"] == 1
+    assert cluster["precision"] == cluster["coverage"] == 1
+    assert nearest["coverage"] == 0
+    assert nearest["precision"] is None
+    assert not account.events
+    assert not account.conn.execute("SELECT * FROM cluster_runs").fetchall()
+
+
+def test_route_holdout_retains_other_space_votes(account, tmp_settings, db_helpers):
+    h = db_helpers
+    review._journal(account.conn)
+    h.insert_person("shared", 10, "Other")
+    for photo in range(1, 6):
+        h.insert_photo("shared", photo)
+        fid = h.insert_face("shared", photo, 100, 100, 200, 200)
+        h.insert_embedding(fid, "arcface", [1.0, 0.0])
+        h.insert_syno_face("shared", photo + 100, photo, 10, BOX)
+        h.insert_person_photo("shared", 10, photo)
+    h.conn.execute("UPDATE faces SET det_score=.99 WHERE space='shared'")
+    h.commit()
+    tmp_settings.crossref.nearest_person_sim = 1.0
+
+    def cluster_metrics(spaces):
+        tmp_settings.nas.spaces = spaces
+        rows = pipeline.calibrate_routing(account.conn, tmp_settings, SPACE, review.Policy())
+        assert all(row["masked"] == 1 for row in rows)
+        return next(row for row in rows if row["route"] == "cluster" and row["floor"] == .9)
+
+    assert cluster_metrics(["personal"])["accepted"] == 1
+    assert cluster_metrics(["personal", "shared"])["accepted"] == 0
+
+
+def test_route_holdout_quarantines_dismissed_disputes(account, tmp_settings):
+    review._journal(account.conn)
+    tmp_settings.crossref.min_labeled = 3
+    tmp_settings.crossref.nearest_person_sim = 1.0
+    account.conn.execute("UPDATE faces SET det_score=.01 WHERE face_id=5")
+
+    def accepted():
+        rows = pipeline.calibrate_routing(account.conn, tmp_settings, SPACE, review.Policy())
+        return next(row["accepted"] for row in rows
+                    if row["route"] == "cluster" and row["floor"] == .9)
+
+    assert accepted() == 1
+    account.queue(4, 20, "hidden")
+    account.conn.execute("UPDATE review_queue SET kind='reassign' WHERE status='hidden'")
+    account.conn.commit()
+    assert accepted() == 0
+
+
+@pytest.mark.parametrize("restriction", ["kind", "hidden"])
+def test_route_holdout_excludes_disabled_proposals(account, tmp_settings, restriction):
+    review._journal(account.conn)
+    if restriction == "kind":
+        tmp_settings.crossref.proposal_kinds = ["new_person"]
+    else:
+        tmp_settings.crossref.hidden_persons = "skip"
+        account.conn.execute("UPDATE persons SET show=0 WHERE id=10")
+
+    rows = pipeline.calibrate_routing(account.conn, tmp_settings, SPACE, review.Policy())
+    assert rows
+    for row in rows:
+        assert row["masked"] == 1
+        assert row["accepted"] == row["coverage"] == 0
+        assert row["precision"] is None
+
+
+def test_disabled_winner_does_not_block_eligible_runner_up(account, tmp_settings):
+    tmp_settings.crossref.proposal_kinds = ["low_confidence"]
+    payload = {"space": SPACE, "photo_id": 7, "face_id": 7}
+    first = dict(kind="assign", person_key=(SPACE, 10), confidence=.99, payload=payload)
+    second = dict(first, kind="low_confidence", confidence=.7, payload=dict(payload, face_id=8))
+    winners, _ = pipeline.native_persistence.select_proposals(
+        account.conn, tmp_settings, [first, second]
+    )
+    assert winners == [second]

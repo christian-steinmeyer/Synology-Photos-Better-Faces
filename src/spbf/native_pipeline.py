@@ -26,7 +26,10 @@ def _annotations(conn, settings, meta):
         JOIN photos p ON p.space=s.space AND p.id=s.photo_id WHERE p.deleted=0
     """):
         boxes[row["space"], row["photo_id"]].append(row)
-    excluded = set()
+    excluded = {r[0] for r in conn.execute("""
+        SELECT f.face_id FROM faces f JOIN photos p ON p.space=f.space AND p.id=f.photo_id
+        WHERE p.deleted=1
+    """)}
     names = crossref._load_person_names(conn)
     named = {
         key for key, name in names.items() if (name or "").strip()
@@ -347,6 +350,24 @@ def _recover(conn, client, space, policy):
     return entries, used, failed
 
 
+def _route_unknowns(fresh, labels):
+    """Keep nearest-person proposals out of overlapping unnamed clusters."""
+    grouped = {item["payload"]["face_ids"][0]: item for item in fresh.new_persons}
+    fresh.new_persons.clear()
+    for cluster in fresh.clusters.values():
+        members = [int(fresh.face_ids[pos]) for pos in cluster.members]
+        unknown = [f for f in members if f not in labels and f not in fresh.predicted_person]
+        if not unknown:
+            continue
+        if min(members) in grouped and len(unknown) == len(members):
+            fresh.new_persons.append(grouped[min(members)])
+            continue
+        # An ambiguous identity or a small cluster cannot justify grouping.
+        for fid in unknown:
+            payload = dict(face_ids=[fid], singleton=True)
+            fresh.new_persons.append(dict(kind="new_person", payload=payload, confidence=None))
+
+
 def _continue_groups(conn, fresh, previous, settings, meta, projected):
     """Reconnect an unambiguous surviving cluster to its original review and destination."""
     owners = defaultdict(set)
@@ -439,6 +460,19 @@ def _continue_groups(conn, fresh, previous, settings, meta, projected):
         fresh.new_persons.append({"kind": "new_person", "payload": payload, "confidence": None})
 
 
+def _disputed_faces(conn, validation, spaces, meta):
+    disputed = {p["payload"]["face_id"] for p in validation.reassigns}
+    # A dismissed identity dispute must not return through the outlier path
+    # when a later run no longer predicts the same alternative.
+    for row in conn.execute("""
+        SELECT payload_json FROM review_queue WHERE kind='reassign' AND status='hidden'
+    """):
+        p = json.loads(row["payload_json"])
+        if p.get("space") in spaces and p.get("face_id") in meta:
+            disputed.add(p["face_id"])
+    return disputed
+
+
 def _phases(conn, settings, spaces, policy, client, persist):
     recovery = {space: _recover(conn, client, space, policy) for space in spaces}
     _release_unwritten_assignments(conn, spaces)
@@ -448,19 +482,11 @@ def _phases(conn, settings, spaces, policy, client, persist):
     person_photos = crossref._load_person_photos(conn)
     validation = _match(conn, settings, data, meta, labels, native, set(), person_photos)
     previous = _invalidate(conn, spaces)
-    disputed = {p["payload"]["face_id"] for p in validation.reassigns}
+    disputed = _disputed_faces(conn, validation, spaces, meta)
     cleanup = replace(validation, assigns=[], new_persons=[], merges=[])
     run = _persist(conn, settings, cleanup, previous)
     if client is not None:
         conn.commit()
-    # A dismissed identity dispute must not return through the outlier path
-    # when a later run no longer predicts the same alternative.
-    for row in conn.execute("""
-        SELECT payload_json FROM review_queue WHERE kind='reassign' AND status='hidden'
-    """):
-        p = json.loads(row["payload_json"])
-        if p.get("space") in spaces and p.get("face_id") in meta:
-            disputed.add(p["face_id"])
     plans, stats = {}, {}
     for space in spaces:
         candidates = _outliers(
@@ -529,6 +555,9 @@ def _phases(conn, settings, spaces, policy, client, persist):
 
     fresh = _match(conn, settings, data, meta, labels, native, disputed, person_photos)
     fresh.reassigns.clear()
+    for item in fresh.assigns:
+        payload = item["payload"]
+        payload["detector"] = meta[payload["face_id"]]["detector"]
     # Model successful recovery without changing the journal or inventing a native ID.
     projected = {
         (e["review_id"], space, e["local_face_id"])
@@ -536,6 +565,7 @@ def _phases(conn, settings, spaces, policy, client, persist):
         for e in entries
         if client is None and policy.native_review and e["outcome"] == "write"
     }
+    _route_unknowns(fresh, labels)
     _continue_groups(conn, fresh, previous, settings, meta, projected)
     fresh_run = _persist(conn, settings, fresh, previous)
     # Calibration needs the original partition including the disputed examples.
@@ -551,6 +581,24 @@ def _phases(conn, settings, spaces, policy, client, persist):
     )
     if client is not None or persist:
         conn.commit()
+    for plan in plans.values():
+        plan["skipped_detections"] = []
+    floor = max(0.5, settings.detection.scrfd_score)
+    for row in conn.execute("SELECT face_id, det_score FROM faces"):
+        fid = row["face_id"]
+        info = meta.get(fid)
+        if not info or info["space"] not in plans or fid in labels:
+            continue
+        if fid in uncertain:
+            reason = "unresolved_annotation_or_box"
+        elif not crossref._confirmed(info) or not floor <= (row["det_score"] or 0) <= 1:
+            reason = "weak_detection"
+        else:
+            continue
+        plans[info["space"]]["skipped_detections"].append(
+            dict(local_face_id=fid, photo_id=info["photo_id"], detector=info["detector"],
+                 reason=reason)
+        )
     for space, plan in plans.items():
         used = (
             stats[space]["face_writes"]
@@ -563,6 +611,10 @@ def _phases(conn, settings, spaces, policy, client, persist):
         matches = review.preview(conn, space, remaining, run_id=fresh_run, candidates=[])
         plan["faces"][:0] = recovery[space][0]
         plan["faces"].extend(matches["faces"])
+        for entry in plan["faces"]:
+            info = meta.get(entry.get("local_face_id"))
+            if info:
+                entry["detector"] = info["detector"]
         plan["summary"] = review._summary(plan["faces"])
         if client is not None:
             writes = review.process(conn, client, space, remaining, run_id=fresh_run, candidates=[])
@@ -595,3 +647,53 @@ def invoke(conn, settings, spaces, policy, client=None, *, persist=False):
     if stats:
         print(json.dumps(stats, sort_keys=True))
     return int(any(s["failed"] for s in stats.values()))
+
+
+def calibrate_routing(conn, settings, space, policy):
+    """Hide identity evidence before scoring new-face proposals in memory."""
+    from synopticon.eval.holdout import _stratified_mask
+
+    meta = crossref._load_face_meta(conn)
+    labels, native, excluded = _annotations(conn, settings, meta)
+    spaces = settings.nas.spaces
+    data = _partition(conn, settings, spaces, meta, excluded)
+    truth = {int(f): labels[f] for f in data[0] if f in labels}
+    cohort_labels = {f: pk for f, pk in truth.items() if pk[0] == space}
+    masked = _stratified_mask(cohort_labels, 0.2, 42)
+    visible = {f: pk for f, pk in truth.items() if f not in masked}
+    photos = crossref._load_person_photos(conn)
+    photos.difference_update((*truth[f], meta[f]["photo_id"]) for f in masked)
+    validation = _match(conn, settings, data, meta, visible, native, set(), photos)
+    disputed = _disputed_faces(conn, validation, spaces, meta)
+    for configured_space in spaces:
+        outliers = _outliers(
+            conn, settings, data, validation, configured_space, policy, visible, native,
+            disputed, None,
+        )
+        disputed.update(o.fid for o in outliers)
+    result = _match(conn, settings, data, meta, visible, native, disputed, photos)
+    predictions = {}
+    winners, _ = native_persistence.select_proposals(conn, settings, result.assigns)
+    for item in winners:
+        p = item["payload"]
+        fid = p["face_id"]
+        if fid in masked:
+            route = "nearest" if "nearest_person" in p else "cluster"
+            predictions[fid] = (route, item["confidence"], item["person_key"] == truth[fid])
+    metrics = []
+    for detector in sorted({meta[f]["detector"] for f in masked}):
+        cohort = [f for f in masked if meta[f]["detector"] == detector]
+        for route in ("cluster", "nearest"):
+            scores = [predictions[f] for f in cohort if f in predictions
+                      and predictions[f][0] == route]
+            configured = policy.assignment_floors.get(f"{space}:{route}:{detector}")
+            floors = {0.0, 0.7, 0.8, 0.9, 0.95}
+            if configured is not None:
+                floors.add(configured)
+            for floor in sorted(floors):
+                kept = [right for _, score, right in scores if score >= floor]
+                metrics.append(dict(detector=detector, route=route, floor=floor,
+                                    masked=len(cohort), accepted=len(kept),
+                                    precision=sum(kept) / len(kept) if kept else None,
+                                    coverage=len(kept) / len(cohort)))
+    return metrics

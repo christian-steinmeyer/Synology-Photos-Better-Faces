@@ -21,10 +21,13 @@ def test_bbox():
     assert _clip_bbox((float("nan"),.2,.4,.4)) is None
 
 def test_assignment_gate():
-    row={"kind":"assign","confidence":0.95}
+    row={"kind":"assign","confidence":0.95,
+         "payload_json": '{"space":"personal","detector":"scrfd"}'}
     assert _mode(row,Policy(auto_assign=False,calibrated=True)) is None
     assert _mode(row,Policy(auto_assign=True,calibrated=False)) is None
-    assert _mode(row,Policy(auto_assign=True,calibrated=True)) == "auto_assign"
+    assert _mode(row,Policy(auto_assign=True,calibrated=True)) is None
+    assert _mode(row,Policy(auto_assign=True, calibrated=True,
+                            assignment_floors={"personal:cluster:scrfd": .9})) == "auto_assign"
 
 def test_does_not_overwrite_existing_annotation(monkeypatch):
     from spbf import native_review as nr
@@ -350,7 +353,7 @@ def _preview_queue(monkeypatch):
     conn = _queue_db()
     conn.execute("CREATE TABLE cluster_runs(run_id INTEGER)")
     for row in [(1, "new_person", {"face_ids": [11, 12, 13]}, None),
-                (2, "assign", {"face_id": 21, "space": "personal", "person_id": 42}, .95),
+                (2, "assign", {"face_id": 21, "space": "personal", "person_id": 42, "detector": "scrfd"}, .95),
                 (3, "low_confidence", {"face_id": 31, "space": "personal", "person_id": 43}, .5),
                 (4, "new_person", {"face_ids": []}, None),
                 (5, "assign", {"face_id": 51, "space": "shared", "person_id": 42}, .95)]:
@@ -370,7 +373,7 @@ def _planned(result):
 def test_preview_lists_each_face_with_every_switch_off(monkeypatch):
     from spbf import native_review as nr
     conn = _preview_queue(monkeypatch)
-    result = nr.preview(conn, "personal", nr.Policy(max_writes=3))
+    result = nr.preview(conn, "personal", nr.Policy(max_writes=3, assignment_floors={"personal:cluster:scrfd": .9}))
     assert _planned(result) == [
         (1, 11, "unnamed_group", "write"),
         (1, 12, "unnamed_group", "write"),
@@ -416,7 +419,7 @@ def test_preview_follows_the_switches_that_are_on(monkeypatch):
 def test_preview_budget_goes_first_to_faces_the_switches_allow(monkeypatch):
     from spbf import native_review as nr
     conn = _preview_queue(monkeypatch)
-    policy = nr.Policy(write=True, auto_assign=True, calibrated=True, max_writes=1)
+    policy = nr.Policy(write=True, auto_assign=True, calibrated=True, max_writes=1, assignment_floors={"personal:cluster:scrfd": .9})
     planned = _planned(nr.preview(conn, "personal", policy))
     assert (2, 21, "auto_assign", "write") in planned
     assert (1, 11, "unnamed_group", "write") in planned
@@ -447,6 +450,7 @@ def test_preview_command_needs_no_nas_session_or_calibration(tmp_path, monkeypat
     def no_client(*a, **k):
         raise AssertionError("preview must not open a NAS session")
 
+    monkeypatch.setenv("SPBF_ASSIGNMENT_FLOORS", '{"personal:cluster:scrfd":0.9}')
     monkeypatch.setattr(nr, "SynoClient", no_client)
     assert nr.main(["preview", "--space", "personal"]) == 0
     saved = json.loads((tmp_path / "spbf-preview-personal.json").read_text())
@@ -775,3 +779,20 @@ def test_disagreement_does_not_extend_named_group(disagreements):
     assert lib.photos[1].name == "Human choice"
     assert lib.photos[2].person_id == 902
     assert not lib.adds
+
+
+@pytest.mark.parametrize("detector,nearest,expected", [
+    ("scrfd", False, "auto_assign"),
+    ("scrfd", True, "unnamed_group"),
+    ("other", False, "unnamed_group"),
+])
+def test_route_specific_floor(detector, nearest, expected):
+    import json
+    payload = {"space": "personal", "detector": detector}
+    if nearest:
+        payload["nearest_person"] = {"margin": .2}
+    row = {"kind": "low_confidence", "confidence": .95, "payload_json": json.dumps(payload)}
+    policy = Policy(native_review=True, calibrated=True, auto_assign=True,
+                    assignment_floors={"personal:cluster:scrfd": .95,
+                                       "personal:nearest:scrfd": .98})
+    assert _mode(row, policy) == expected

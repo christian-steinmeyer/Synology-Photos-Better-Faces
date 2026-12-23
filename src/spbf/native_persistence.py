@@ -8,6 +8,29 @@ from synopticon.db import Connection, store
 from synopticon.progress import get_emitter
 
 
+def select_proposals(conn, settings, items, *, existing=None):
+    """Filter before choosing photo winners. Only live queues have prior claims."""
+    hidden_mode = settings.crossref.hidden_persons
+    hidden = crossref.load_hidden_persons(conn) if hidden_mode != "suggest" else set()
+    hidden_skipped = 0
+    eligible = []
+    for item in items:
+        kind = item["kind"]
+        pk = item["person_key"]
+        if kind not in settings.crossref.proposal_kinds:
+            continue
+        if existing is not None:
+            seen = existing["reassign" if kind == "reassign" else "assign"]
+            if ((item["payload"]["face_id"], pk[1]) in seen
+                    or crossref._photo_person(item) in existing["photo_person"]):
+                continue
+        if pk in hidden and crossref._suppressed_for_hidden(kind, hidden_mode):
+            hidden_skipped += 1
+            continue
+        eligible.append(item)
+    return crossref._one_per_photo(eligible), hidden_skipped
+
+
 def persist_clustering(conn: Connection, settings: Settings, result: crossref.ClusterResult) -> int:
     """Adapt crossref.run_clustering persistence for rollback-only previews and phased writes."""
     emitter = get_emitter()
@@ -20,9 +43,6 @@ def persist_clustering(conn: Connection, settings: Settings, result: crossref.Cl
 
     existing = crossref._existing_identities(conn)
     enabled = set(settings.crossref.proposal_kinds)
-    hidden_mode = settings.crossref.hidden_persons
-    hidden = crossref.load_hidden_persons(conn) if hidden_mode != "suggest" else set()
-    hidden_skipped = 0
     ts = store.now()
 
     params = {
@@ -60,28 +80,10 @@ def persist_clustering(conn: Connection, settings: Settings, result: crossref.Cl
                 (run_id, cid, int(face_ids[pos])),
             )
 
-    # review_queue with cross-run dedup. The per-photo contest runs only on
-    # what survives these filters, or an already-seen winner would block the
-    # runner-up for good.
-    def queueable(item: dict) -> bool:
-        nonlocal hidden_skipped
-        kind = item["kind"]
-        pk = item["person_key"]
-        seen = existing["reassign" if kind == "reassign" else "assign"]
-        if (
-            kind not in enabled
-            or (item["payload"]["face_id"], pk[1]) in seen
-            or crossref._photo_person(item) in existing["photo_person"]
-        ):
-            return False
-        if pk in hidden and crossref._suppressed_for_hidden(kind, hidden_mode):
-            hidden_skipped += 1
-            return False
-        return True
-
-    assigns, reassigns = crossref._split_kinds(
-        crossref._one_per_photo([a for a in [*result.assigns, *result.reassigns] if queueable(a)])
+    winners, hidden_skipped = select_proposals(
+        conn, settings, [*result.assigns, *result.reassigns], existing=existing
     )
+    assigns, reassigns = crossref._split_kinds(winners)
     for item in sorted(assigns, key=lambda x: x["payload"]["face_id"]):
         pk = item["person_key"]
         payload = dict(item["payload"])
