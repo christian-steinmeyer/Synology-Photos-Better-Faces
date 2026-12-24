@@ -690,7 +690,7 @@ def invoke(conn, settings, spaces, policy, client=None, *, persist=False):
     return int(any(s["failed"] for s in stats.values()))
 
 
-def calibrate_routing(conn, settings, space, policy, floors=None):
+def calibrate_routing(conn, settings, space, policy, floors=None, *, seed=42):
     """Hide identity evidence before scoring new-face proposals in memory."""
     from synopticon.eval.holdout import _stratified_mask
 
@@ -702,7 +702,7 @@ def calibrate_routing(conn, settings, space, policy, floors=None):
     data = _partition(conn, settings, spaces, meta, excluded)
     truth = {int(f): labels[f] for f in data[0] if f in labels}
     cohort_labels = {f: pk for f, pk in truth.items() if pk[0] == space}
-    masked = _stratified_mask(cohort_labels, 0.2, 42)
+    masked = _stratified_mask(cohort_labels, 0.2, seed)
     visible = {f: pk for f, pk in truth.items() if f not in masked}
     photos = crossref._load_person_photos(conn)
     photos.difference_update((*truth[f], meta[f]["photo_id"]) for f in masked)

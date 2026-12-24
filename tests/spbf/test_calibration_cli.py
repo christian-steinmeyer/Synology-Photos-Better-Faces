@@ -1,0 +1,96 @@
+import json
+import os
+
+import pytest
+
+from spbf import headless
+
+
+@pytest.fixture
+def commands(tmp_path, monkeypatch):
+    account = {
+        "id": "test",
+        "username": "u",
+        "password_env": "PASS_TEST",
+        "spaces": ["personal"],
+    }
+    monkeypatch.setenv("SPBF_ACCOUNTS_JSON", json.dumps({"accounts": [account]}))
+    monkeypatch.setenv("PASS_TEST", "dummy")
+    monkeypatch.setenv("SYNOLOGY_URL", "https://nas.invalid")
+    monkeypatch.setenv("SPBF_DATA_DIR", str(tmp_path))
+    calls = []
+
+    def record(command, *, env, check):
+        assert check
+        calls.append((command[3:], env))
+
+    monkeypatch.setattr(headless.subprocess, "run", record)
+    return calls
+
+
+def test_seeds_and_floors(commands):
+    headless.main(["calibrate-routing", "--seeds", "0", "7", "0", "--floors", ".55"])
+    assert commands[0][0] == [
+        "calibrate-routing",
+        "--space",
+        "personal",
+        "--floors",
+        "0.55",
+        "--seeds",
+        "0",
+        "7",
+    ]
+
+
+def test_threshold_combinations_are_isolated(commands, monkeypatch):
+    monkeypatch.setenv("SPBF_OUTLIER_MIN_DETECTION", "0.8")
+    headless.main(
+        [
+            "calibrate-outliers",
+            "--min-detection",
+            ".7",
+            ".95",
+            ".70",
+            "--min-remaining",
+            "5",
+            "10",
+            "--max-similarity",
+            "-0.1",
+            "--min-cohesion",
+            ".4",
+            "--min-cluster-size",
+            "4",
+        ]
+    )
+    assert len(commands) == 4
+    assert {
+        (env["SPBF_OUTLIER_MIN_DETECTION"], env["SPBF_OUTLIER_MIN_REMAINING"])
+        for _, env in commands
+    } == {("0.7", "5"), ("0.7", "10"), ("0.95", "5"), ("0.95", "10")}
+    for _, env in commands:
+        assert env["SPBF_OUTLIER_MAX_SIMILARITY"] == "-0.1"
+        assert env["SPBF_OUTLIER_MIN_CLUSTER_SIZE"] == "4"
+        assert env["SYNOPTICON_CROSSREF__MIN_COHESION"] == "0.4"
+    assert os.environ["SPBF_OUTLIER_MIN_DETECTION"] == "0.8"
+    headless.main(["calibrate-outliers"])
+    assert len(commands) == 5
+    assert commands[-1][1]["SPBF_OUTLIER_MIN_DETECTION"] == "0.8"
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--min-detection", "nan"),
+        ("--max-similarity", "1.1"),
+        ("--min-remaining", "0"),
+        ("--min-cluster-size", "1"),
+        ("--min-cohesion", "-1.1"),
+        ("--seeds", "-1"),
+    ],
+)
+def test_bad_sweeps_fail_before_start(commands, option, value):
+    command = "calibrate-routing" if option == "--seeds" else "calibrate-outliers"
+    with pytest.raises(SystemExit) as exc:
+        headless.main([command, option, value])
+    assert exc.value.code == 2
+    assert not commands
