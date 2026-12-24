@@ -690,7 +690,7 @@ def invoke(conn, settings, spaces, policy, client=None, *, persist=False):
     return int(any(s["failed"] for s in stats.values()))
 
 
-def calibrate_routing(conn, settings, space, policy):
+def calibrate_routing(conn, settings, space, policy, floors=None):
     """Hide identity evidence before scoring new-face proposals in memory."""
     from synopticon.eval.holdout import _stratified_mask
 
@@ -730,10 +730,10 @@ def calibrate_routing(conn, settings, space, policy):
             scores = [predictions[f] for f in cohort if f in predictions
                       and predictions[f][0] == route]
             configured = policy.assignment_floors.get(f"{space}:{route}:{detector}")
-            floors = {0.0, 0.7, 0.8, 0.9, 0.95}
+            sweep = set(floors or (0.0, 0.7, 0.8, 0.9, 0.95))
             if configured is not None:
-                floors.add(configured)
-            for floor in sorted(floors):
+                sweep.add(configured)
+            for floor in sorted(sweep):
                 kept = [right for _, score, right in scores if score >= floor]
                 metrics.append(dict(detector=detector, route=route, floor=floor,
                                     masked=len(cohort), accepted=len(kept),

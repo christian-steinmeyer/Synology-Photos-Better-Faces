@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
+import math
 import os
 
 import numpy as np
@@ -40,7 +41,7 @@ class Outlier:
 
 
 def _select(run, space, rule, cohesion, ids, vectors, labels, native, names, scores,
-            clusters, excluded):
+            clusters, excluded, trace=None):
     # Only native face matches count toward the retained population. Compute
     # leave-one-out means with one vector sum per person.
     positions = defaultdict(list)
@@ -52,28 +53,63 @@ def _select(run, space, rule, cohesion, ids, vectors, labels, native, names, sco
     remaining = Counter()
     for key, indices in positions.items():
         remaining[key] = len(indices)
-        if len(indices) <= rule.retain:
+        if trace is None and len(indices) <= rule.retain:
             continue
         total = vectors[indices].sum(axis=0, dtype=np.float64)
         for i in indices:
             fid = int(ids[i])
-            if fid in excluded or fid not in clusters:
+            if trace is None and (fid in excluded or fid not in clusters):
                 continue
-            cid, size, tightness, mapped = clusters[fid]
-            if (size < rule.cluster_size or tightness is None or not tightness >= cohesion
-                    or mapped == key or not rule.detection <= (scores.get(fid) or 0) <= 1):
+            cid, size, tightness, mapped = clusters.get(fid, (None, None, None, None))
+            score = scores.get(fid)
+            reasons = []
+            if fid in excluded:
+                reasons.append("reassign_proposed")
+            if len(indices) <= rule.retain:
+                reasons.append("retention")
+            if fid not in clusters:
+                reasons.append("no_cluster")
+            else:
+                if size < rule.cluster_size:
+                    reasons.append("cluster_size")
+                if tightness is None or not tightness >= cohesion:
+                    reasons.append("cohesion")
+                if mapped == key:
+                    reasons.append("mapped_to_source")
+            if not rule.detection <= (score or 0) <= 1:
+                reasons.append("detection")
+            if reasons and trace is None:
                 continue
-            similarity = float(vectors[i] @ (total - vectors[i])) / (len(indices) - 1)
-            if similarity < rule.similarity:
+            similarity = (float(vectors[i] @ (total - vectors[i])) / (len(indices) - 1)
+                          if len(indices) > 1 else None)
+            if similarity is None or not similarity < rule.similarity:
+                reasons.append("similarity")
+            if trace is not None and fid in trace:
+                trace[fid].update(
+                    detection=_finite(score), cluster_size=size, cohesion=_finite(tightness),
+                    similarity=_finite(similarity), source_count=len(indices),
+                    mapped_to_source=mapped == key, reassign_proposed=fid in excluded,
+                    remaining_if_moved=len(indices) - 1, reasons=reasons,
+                )
+            if not reasons:
                 candidates.append(Outlier(run, cid, fid, native[fid], key[1], names[key], similarity))
     for item in sorted(candidates, key=lambda x: (x.similarity, x.fid)):
         key = (space, item.source)
+        if trace is not None and item.fid in trace:
+            row = trace[item.fid]
+            row["remaining_if_moved"] = remaining[key] - 1
+            if remaining[key] <= rule.retain:
+                row["reasons"].append("retention")
         if remaining[key] > rule.retain:
             remaining[key] -= 1
             yield item
 
 
-def discover(conn, settings, space, rule, *, calibrate=False):
+def _finite(value):
+    return float(value) if value is not None and math.isfinite(value) else None
+
+
+def discover(conn, settings, space, rule, *, calibrate=False, diagnostics=None):
     if settings is None:
         from synopticon.config import load_settings
         settings = load_settings()
@@ -115,9 +151,9 @@ def discover(conn, settings, space, rule, *, calibrate=False):
     scores = {r["face_id"]: r["det_score"] for r in conn.execute(
         "SELECT face_id, det_score FROM faces WHERE space=?", (space,))}
 
-    def select(tags, mapping, covered):
+    def select(tags, mapping, covered, trace=None):
         return list(_select(run, space, rule, settings.crossref.min_cohesion, ids, vectors,
-                            tags, native, names, scores, mapping, covered))
+                            tags, native, names, scores, mapping, covered, trace))
 
     if not calibrate:
         covered = set()
@@ -155,7 +191,27 @@ def discover(conn, settings, space, rule, *, calibrate=False):
         )
         mapping = {int(ids[i]): (cid, len(c.members), c.cohesion, c.mapped_person)
                    for cid, c in result.clusters.items() for i in c.members}
-        moved = select(tags, mapping, {p["payload"]["face_id"] for p in result.reassigns})
+        covered = {p["payload"]["face_id"] for p in result.reassigns}
+        trace = None
+        if diagnostics is not None:
+            trace = {fid: {"corrupted": fid in changed} for fid in sorted(pool)}
+        moved = select(tags, mapping, covered, trace)
+        if trace is not None:
+            selected = {item.fid for item in moved}
+            for fid, row in trace.items():
+                row["selected"] = fid in selected
+                row.setdefault("reasons", ["ineligible_source"])
+            diagnostics[mode] = {
+                "faces": list(trace.values()),
+                "reasons_by_cohort": {
+                    cohort: dict(Counter(reason for row in trace.values()
+                                         if row["corrupted"] == corrupted
+                                         for reason in row["reasons"]))
+                    for cohort, corrupted in (("correct", False), ("corrupted", True))
+                },
+                "corrupted_reassign_proposed": len(covered.intersection(changed)),
+                "correct_reassign_proposed": len(covered.intersection(pool).difference(changed)),
+            }
         hits = sum(item.fid in changed for item in moved)
         metrics[mode] = dict(corrupted=len(changed), corrupted_moved=hits,
                              correct=len(pool)-len(changed), correct_moved=len(moved)-hits)

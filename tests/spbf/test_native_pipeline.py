@@ -740,3 +740,15 @@ def test_outlier_calibration_rechecks_saved_cluster_evidence(account, tmp_settin
     h.conn.execute("UPDATE annotation_assessments SET verdict='uncertain' WHERE face_id=1")
     assert pool_sizes() == {1}
     assert not account.events
+
+
+def test_custom_routing_sweep(account, tmp_settings):
+    review._journal(account.conn)
+    policy = review.Policy()
+    default = pipeline.calibrate_routing(account.conn, tmp_settings, SPACE, policy)
+    detector = default[0]["detector"]
+    policy = replace(policy, assignment_floors={f"{SPACE}:cluster:{detector}": .63})
+    rows = pipeline.calibrate_routing(account.conn, tmp_settings, SPACE, policy, [.55, .4, .55])
+    assert [r["floor"] for r in rows if r["route"] == "cluster"] == [.4, .55, .63]
+    assert [r["floor"] for r in rows if r["route"] == "nearest"] == [.4, .55]
+    assert not account.events

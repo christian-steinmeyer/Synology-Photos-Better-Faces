@@ -163,8 +163,10 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Headless multi-account Synopticon")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing"):
+    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers"):
         commands.add_parser(name)
+    route_parser = commands.add_parser("calibrate-routing")
+    route_parser.add_argument("--floors", nargs="+", type=float, help="confidence thresholds in [0, 1]")
     snapshot = commands.add_parser("face-snapshot", help="read live photo annotations and person metadata")
     snapshot.add_argument("account")
     snapshot.add_argument("space", choices=["personal", "shared"])
@@ -177,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     exec_parser.add_argument("child", metavar="command", choices=EXEC_COMMANDS)
     exec_parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    floors = getattr(args, "floors", None)
+    if floors and any(not 0 <= f <= 1 for f in floors):
+        parser.error("--floors must be in [0, 1]")
+    sweep = ["--floors", *map(str, floors)] if floors else []
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_root = Path(os.environ.get("SPBF_DATA_DIR", "/data")).resolve()
     accounts = load_accounts()
@@ -221,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                 for sp in account["spaces"]:
                     subprocess.run(
                         [sys.executable, "-m", "spbf.native_review",
-                         args.command, "--space", sp], env=env, check=True,
+                         args.command, "--space", sp, *sweep], env=env, check=True,
                     )
         return 0
     # All downloaded weights live in the persistent models volume. The
