@@ -1,9 +1,9 @@
 """Offline selection and corruption scoring for headless outlier review."""
-from collections import Counter, defaultdict
-from dataclasses import dataclass
 import json
 import math
 import os
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -109,6 +109,29 @@ def _finite(value):
     return float(value) if value is not None and math.isfinite(value) else None
 
 
+def _unknown_identity(labels, pool):
+    """Hide complete identities while retaining their unlabelled cluster members."""
+    groups = defaultdict(list)
+    for fid in sorted(pool):
+        groups[labels[fid]].append(fid)
+    if len(groups) < 2:
+        return {}, set()
+    rng = np.random.default_rng(42)
+    # Reserve the largest group as a possible destination. Prefer small holdouts
+    # so masking a popular identity does not remove most of the controls.
+    ordered = sorted(groups, key=lambda key: (len(groups[key]), key))
+    budget = max(1, round(.05 * len(pool)))
+    sampled = []
+    hidden = set()
+    for key in ordered[:-1]:
+        hidden.add(key)
+        sampled.extend(rng.permutation(groups[key])[:budget - len(sampled)].tolist())
+        if len(sampled) == budget:
+            break
+    targets = [key for key in ordered if key not in hidden]
+    return {fid: targets[rng.integers(len(targets))] for fid in sampled}, hidden
+
+
 def discover(conn, settings, space, rule, *, calibrate=False, diagnostics=None):
     if settings is None:
         from synopticon.config import load_settings
@@ -151,9 +174,9 @@ def discover(conn, settings, space, rule, *, calibrate=False, diagnostics=None):
     scores = {r["face_id"]: r["det_score"] for r in conn.execute(
         "SELECT face_id, det_score FROM faces WHERE space=?", (space,))}
 
-    def select(tags, mapping, covered, trace=None):
+    def select(tags, mapping, covered, trace=None, native_ids=native):
         return list(_select(run, space, rule, settings.crossref.min_cohesion, ids, vectors,
-                            tags, native, names, scores, mapping, covered, trace))
+                            tags, native_ids, names, scores, mapping, covered, trace))
 
     if not calibrate:
         covered = set()
@@ -177,27 +200,41 @@ def discover(conn, settings, space, rule, *, calibrate=False, diagnostics=None):
     partition = np.array([clusters.get(int(f), (-1,))[0] for f in ids])
     pool = [int(f) for f in ids if f in native and f in clusters
             and labels.get(f) in names and labels[f][0] == space]
+    modes = (*MODES, "unknown_identity")
     if not pool:
-        return {mode: dict(corrupted=0, corrupted_moved=0, correct=0, correct_moved=0)
-                for mode in MODES}
+        if diagnostics is not None:
+            diagnostics["unknown_identity"] = {"status": "empty_pool", "faces": []}
+        return {mode: {"corrupted": 0, "corrupted_moved": 0, "correct": 0, "correct_moved": 0}
+                for mode in modes}
     metrics = {}
-    for mode in MODES:
-        changed = corrupt(labels, pool, ids, vectors, known, .05, 42, mode)
+    for mode in modes:
+        hidden = set()
+        if mode == "unknown_identity":
+            changed, hidden = _unknown_identity(labels, pool)
+        else:
+            changed = corrupt(labels, pool, ids, vectors, known, .05, 42, mode)
         tags = {**labels, **changed}
+        scenario_photos = _photos_after(photos, labels, changed, meta)
+        scenario_native = native
+        cohort = pool
+        if hidden:
+            tags = {fid: key for fid, key in tags.items() if key not in hidden}
+            scenario_native = {fid: sid for fid, sid in native.items() if fid in tags}
+            scenario_photos = {row for row in scenario_photos if row[:2] not in hidden}
+            cohort = [fid for fid in pool if fid in tags]
         result = crossref._crossref_core(
             ids, vectors, partition, tags, settings, meta,
-            _photos_after(photos, labels, changed, meta), syno_face_ids=native,
-            known_persons=known,
+            scenario_photos, syno_face_ids=scenario_native, known_persons=known - hidden,
         )
         mapping = {int(ids[i]): (cid, len(c.members), c.cohesion, c.mapped_person)
                    for cid, c in result.clusters.items() for i in c.members}
         covered = {p["payload"]["face_id"] for p in result.reassigns}
         trace = None
         if diagnostics is not None:
-            trace = {fid: {"corrupted": fid in changed} for fid in sorted(pool)}
-        moved = select(tags, mapping, covered, trace)
+            trace = {fid: {"corrupted": fid in changed} for fid in sorted(cohort)}
+        moved = select(tags, mapping, covered, trace, scenario_native)
+        selected = {item.fid for item in moved}.intersection(cohort)
         if trace is not None:
-            selected = {item.fid for item in moved}
             for fid, row in trace.items():
                 row["selected"] = fid in selected
                 row.setdefault("reasons", ["ineligible_source"])
@@ -210,9 +247,13 @@ def discover(conn, settings, space, rule, *, calibrate=False, diagnostics=None):
                     for cohort, corrupted in (("correct", False), ("corrupted", True))
                 },
                 "corrupted_reassign_proposed": len(covered.intersection(changed)),
-                "correct_reassign_proposed": len(covered.intersection(pool).difference(changed)),
+                "correct_reassign_proposed": len(covered.intersection(cohort).difference(changed)),
             }
-        hits = sum(item.fid in changed for item in moved)
-        metrics[mode] = dict(corrupted=len(changed), corrupted_moved=hits,
-                             correct=len(pool)-len(changed), correct_moved=len(moved)-hits)
+            if mode == "unknown_identity":
+                diagnostics[mode].update(hidden_identities=len(hidden),
+                                         withheld_controls=len(pool) - len(cohort),
+                                         status="evaluated" if changed else "insufficient_identities")
+        hits = len(selected.intersection(changed))
+        metrics[mode] = {"corrupted": len(changed), "corrupted_moved": hits,
+                             "correct": len(cohort)-len(changed), "correct_moved": len(selected)-hits}
     return metrics
