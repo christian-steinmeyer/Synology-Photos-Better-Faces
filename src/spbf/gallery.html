@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Better Faces · Cluster review</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f5;color:#182f33;font:15px/1.5 system-ui,sans-serif}
+header{background:#123439;color:white;padding:26px 4vw}
+main{padding:20px 4vw 50px}
+.brand{font:bold 12px monospace;letter-spacing:2px;color:#99dfcb}
+h1{font-size:clamp(23px,3vw,34px);margin:8px 0}
+#totals{color:#c6e4dd}
+.bar,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+button,select,input{font:inherit;border:1px solid #becdca;border-radius:8px;background:white;color:inherit;padding:8px 12px;max-width:100%}
+button,select{cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#12645b;color:white}
+button:disabled{opacity:.45;cursor:default}
+#search{width:205px}
+nav{margin:18px 0}
+#count{margin-right:auto;font-variant-numeric:tabular-nums}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(158px,100%),1fr));gap:13px}
+article{background:white;border:1px solid #dfe6e4;border-radius:12px;overflow:hidden;font-size:13px}
+.pic{aspect-ratio:1;background:#e1e9e7;position:relative;display:grid;place-items:center;color:#506461}
+img{width:100%;height:100%;object-fit:contain;position:absolute}
+.badge{position:absolute;bottom:6px;left:6px;background:#ffe4a8;color:#653900;padding:2px 6px;border-radius:5px;font-weight:600}
+.details{padding:10px;overflow-wrap:anywhere}
+.details button{display:block;color:#12645b;font-weight:600;background:white;padding:0;border:none;text-align:left}
+.details button:hover{text-decoration:underline}
+.muted{color:#526566;font-size:12px}
+#key{margin:16px 0;color:#506461;font-size:13px}
+#more{margin:20px auto;display:block}
+#more[hidden]{display:none}
+</style>
+<header>
+<div class="brand">BETTER FACES · PRIVATE / OFFLINE PREVIEW</div>
+<h1>Cluster review</h1>
+<div id="totals"></div>
+</header>
+<main>
+<div class="bar" id="tabs"></div>
+<p id="key">Group links show proposed destinations. Cluster links show preview faces from the same source cluster. Cluster size includes members outside the preview. Amber marks multiple faces from one photo in a proposed group.</p>
+<div class="bar">
+<input type="search" id="search" placeholder="Photo or face ID" aria-label="Photo or face ID">
+<select id="order" aria-label="Sort faces">
+<option value="group">Largest groups first</option>
+<option value="cluster">Largest clusters first</option>
+<option value="photo">Photo ID</option>
+<option value="score">Lowest match score first</option>
+<option value="cohesion">Lowest cohesion first</option>
+</select>
+<button id="reset">Reset</button>
+</div>
+<nav><strong id="count" aria-live="polite"></strong><button id="prev">Previous</button><button id="next">Next</button></nav>
+<section id="grid"></section>
+<button id="more">Next page ↑</button>
+</main>
+<script>
+"use strict";
+const rows = [
+/*ROWS*/
+];
+const el = id => document.getElementById(id);
+const fmt = x => x.toLocaleString("en-US");
+const number = x => x == null ? "—" : x.toFixed(3);
+function counts(key) {
+  const result = new Map();
+  for (const r of rows) result.set(key(r), (result.get(key(r)) || 0) + 1);
+  return result;
+}
+const groups = counts(r => r.group);
+const samePhoto = counts(r => r.group + "/" + r.photo);
+for (const r of rows) {
+  r.total = groups.get(r.group);
+  r.repeat = r.photo == null ? 0 : samePhoto.get(r.group + "/" + r.photo);
+}
+const review = r => r.mode === "unnamed_group";
+const filters = {
+  "All faces": () => true,
+  "Same photo": r => r.repeat > 1,
+  "Single proposals": r => review(r) && r.total === 1,
+  "Split from cluster": r => review(r) && r.total === 1 && r.size > 1,
+  "Auto assign": r => r.mode === "auto_assign",
+  "Missing crop": r => !r.image
+};
+el("totals").textContent = [fmt(rows.length)+" faces",
+  fmt(new Set(rows.filter(review).map(r => r.group)).size)+" unnamed groups",
+  fmt(rows.filter(r => r.size === 1).length)+" faces in single-member clusters"].join("   ·   ");
+let active = "All faces", match = filters[active], page = 0;
+const limit = 96;
+function add(parent, tag, text, cls="") {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function show(label, test) {
+  active = label;
+  match = test;
+  el("search").value = "";
+  page = 0;
+  render();
+  el("tabs").scrollIntoView();
+}
+for (const [label,test] of Object.entries(filters)) {
+  const button = add(el("tabs"),"button",label+" · "+fmt(rows.filter(test).length));
+  button.dataset.label = label;
+  button.onclick = () => show(label,test);
+}
+function card(r) {
+  const tile = add(el("grid"),"article","");
+  const pic = add(tile,"div",r.image ? "" : "Crop unavailable","pic");
+  if (r.image) {
+    const img = add(pic,"img","");
+    img.alt = "Face "+r.face;
+    img.loading = "lazy";
+    img.src = "data:image/jpeg;base64,"+r.image;
+  }
+  if (r.repeat > 1) add(pic,"span",r.repeat+" in photo","badge");
+  const box = add(tile,"div","","details");
+  add(box,"button",r.group+" · "+fmt(r.total)).onclick = () => show(r.group,x => x.group === r.group);
+  if (r.cluster != null) {
+    const label = "Cluster "+r.cluster;
+    add(box,"button",label+" · "+fmt(r.size)).onclick = () => show(label,x => x.cluster === r.cluster);
+    add(box,"div","Cohesion "+number(r.cohesion)+" · "+r.votes+" votes","muted");
+  } else add(box,"div","No fresh cluster","muted");
+  add(box,"div","Photo "+r.photo+" · Face "+r.face,"muted");
+  if (r.score != null) add(box,"div","Match score "+number(r.score));
+  add(box,"div",[r.reason || r.mode,r.outcome === "write" ? "would write" : r.outcome].join(" · ").replaceAll("_"," "));
+}
+function render() {
+  const query = el("search").value.trim();
+  const list = rows.filter(r => match(r) && (!query || String(r.photo) === query || String(r.face) === query));
+  const order = el("order").value;
+  list.sort((a,b) => {
+    if (order === "group") return b.total-a.total || a.group.localeCompare(b.group) || b.repeat-a.repeat || a.photo-b.photo;
+    if (order === "cluster") return b.size-a.size || a.cluster-b.cluster || a.photo-b.photo;
+    return (a[order] ?? Infinity)-(b[order] ?? Infinity);
+  });
+  const start = page * limit;
+  el("count").textContent = active+" · "+(list.length ? fmt(start+1)+"–"+fmt(Math.min(start+limit,list.length))+" of "+fmt(list.length) : "No faces");
+  el("prev").disabled = page === 0;
+  el("more").hidden = el("next").disabled = start+limit >= list.length;
+  for (const tab of el("tabs").children) tab.setAttribute("aria-pressed",tab.dataset.label === active);
+  el("grid").replaceChildren();
+  list.slice(start,start+limit).forEach(card);
+}
+el("reset").onclick = () => { el("order").value="group"; show("All faces",filters["All faces"]); };
+el("search").oninput = el("order").onchange = () => { page=0; render(); };
+el("prev").onclick = () => { page--; render(); };
+el("next").onclick = el("more").onclick = () => { page++; render(); el("count").scrollIntoView(); };
+render();
+</script>
+</html>

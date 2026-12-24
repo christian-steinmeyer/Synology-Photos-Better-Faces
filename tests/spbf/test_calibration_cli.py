@@ -94,3 +94,11 @@ def test_bad_sweeps_fail_before_start(commands, option, value):
         headless.main([command, option, value])
     assert exc.value.code == 2
     assert not commands
+
+
+def test_gallery_only_for_explicit_preview(commands):
+    headless.main(["preview"])
+    headless.main(["preview", "--html"])
+    assert [cmd for cmd, _ in commands] == [["preview"], ["preview", "--html"]]
+    with pytest.raises(SystemExit):
+        headless.main(["once", "--html"])

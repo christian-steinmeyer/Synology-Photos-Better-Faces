@@ -11,3 +11,6 @@ dependencies = ["synopticon"]
 [tool.setuptools]
 packages = ["spbf"]
 package-dir = {spbf = "."}
+
+[tool.setuptools.package-data]
+spbf = ["gallery.html"]

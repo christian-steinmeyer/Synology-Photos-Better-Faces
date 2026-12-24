@@ -1093,7 +1093,10 @@ def main(argv=None) -> int:
     parser.add_argument("--space", choices=["personal", "shared"])
     parser.add_argument("--floors", type=float, nargs="+")
     parser.add_argument("--seeds", type=int, nargs="+")
+    parser.add_argument("--html", action="store_true")
     args = parser.parse_args(argv)
+    if args.html and args.command != "preview":
+        parser.error("--html requires preview")
     if args.seeds and (args.command != "calibrate-routing" or min(args.seeds) < 0):
         parser.error("--seeds requires calibrate-routing and nonnegative integers")
     if args.floors and (args.command != "calibrate-routing" or any(not 0 <= f <= 1 for f in args.floors)):
@@ -1136,7 +1139,7 @@ def main(argv=None) -> int:
                 policy.native_review or policy.auto_assign or policy.outlier_review):
             with SynoClient(settings, conn) as client:
                 return invoke(conn, settings, spaces, policy, client)
-        return invoke(conn, settings, spaces, policy, persist=args.command == "run")
+        return invoke(conn, settings, spaces, policy, persist=args.command == "run", html=args.html)
     finally:
         conn.close()
 
