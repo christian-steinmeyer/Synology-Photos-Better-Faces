@@ -772,3 +772,30 @@ def test_routing_seed_reaches_holdout(account, tmp_settings, monkeypatch):
     assert pipeline.calibrate_routing(*args, seed=42) == default
     assert seeds == [42, 7, 42]
     assert not account.events
+
+
+def test_private_gallery_uses_preview_partition(account, tmp_settings):
+    from PIL import Image
+
+    root = tmp_settings.storage
+    dest = root.data_dir / "spbf-preview-personal.html"
+    assert account.run(live=False) == 0
+    assert not dest.exists()
+    folder = root.crops_dir / "07"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "7_ctx.jpg").write_bytes(b"broken")
+    Image.new("RGB", (112, 112), "green").save(folder / "7.jpg")
+    assert pipeline.invoke(account.conn, tmp_settings, [SPACE], review.Policy(), html=True) == 0
+    html = dest.read_text()
+    assert dest.stat().st_mode & 0o077 == 0
+    assert "Alice" not in html and "Bob" not in html
+    assert str(root.data_dir) not in html
+    rows = [json.loads(line[:-1]) for line in html.splitlines() if line.startswith('{"face":')]
+    assert len(rows) == len(account.plan()["faces"])
+    face = next(row for row in rows if row["face"] == 7)
+    assert face["image"].startswith("/9j/")
+    assert face["size"] > 1
+    assert face["cohesion"] is not None
+    assert any(row["image"] is None for row in rows)
+    assert not account.events
+    assert not account.conn.execute("SELECT * FROM cluster_runs").fetchall()

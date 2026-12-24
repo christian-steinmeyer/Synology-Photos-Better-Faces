@@ -182,8 +182,10 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Headless multi-account Synopticon")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
+    for name in ("once", "daemon", "accounts", "check", "evaluate"):
         commands.add_parser(name)
+    preview = commands.add_parser("preview")
+    preview.add_argument("--html", action="store_true", help="export private offline crop galleries")
     route_parser = commands.add_parser("calibrate-routing")
     route_parser.add_argument("--floors", nargs="+", type=float, help="confidence thresholds in [0, 1]")
     route_parser.add_argument("--seeds", nargs="+", type=int, help="holdout seeds (default 42)")
@@ -254,7 +256,8 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.run([sys.executable, "-m", "synopticon", "eval", "holdout"],
                                env=env, check=True)
             elif args.command == "preview":
-                subprocess.run([sys.executable, "-m", "spbf.native_review", "preview"],
+                subprocess.run([sys.executable, "-m", "spbf.native_review", "preview",
+                                *(["--html"] if args.html else [])],
                                env=env, check=True)
             else:
                 for sp in account["spaces"]:

@@ -661,18 +661,22 @@ def _phases(conn, settings, spaces, policy, client, persist):
             writes = review.process(conn, client, space, remaining, run_id=fresh_run, candidates=[])
             for key, count in writes.items():
                 stats[space][key] += count
-    return plans, stats
+    return plans, stats, fresh
 
 
-def invoke(conn, settings, spaces, policy, client=None, *, persist=False):
+def invoke(conn, settings, spaces, policy, client=None, *, persist=False, html=False):
     if not policy.write:
         client = None
     review._journal(conn)
     try:
-        plans, stats = _phases(conn, settings, spaces, policy, client, persist)
+        plans, stats, fresh = _phases(conn, settings, spaces, policy, client, persist)
     finally:
         if client is None:
             conn.rollback()
+    if html:
+        from .gallery import export
+
+        export(settings, plans, fresh)
     for space, plan in plans.items():
         path = Path(settings.storage.data_dir) / f"spbf-preview-{space}.json"
         review._write_json(path, plan)
