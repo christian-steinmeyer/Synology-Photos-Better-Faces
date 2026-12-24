@@ -752,3 +752,23 @@ def test_custom_routing_sweep(account, tmp_settings):
     assert [r["floor"] for r in rows if r["route"] == "cluster"] == [.4, .55, .63]
     assert [r["floor"] for r in rows if r["route"] == "nearest"] == [.4, .55]
     assert not account.events
+
+
+def test_routing_seed_reaches_holdout(account, tmp_settings, monkeypatch):
+    from synopticon.eval import holdout
+
+    review._journal(account.conn)
+    original = holdout._stratified_mask
+    seeds = []
+
+    def capture(labels, fraction, seed):
+        seeds.append(seed)
+        return original(labels, fraction, seed)
+
+    monkeypatch.setattr(holdout, "_stratified_mask", capture)
+    args = account.conn, tmp_settings, SPACE, review.Policy()
+    default = pipeline.calibrate_routing(*args)
+    pipeline.calibrate_routing(*args, seed=7)
+    assert pipeline.calibrate_routing(*args, seed=42) == default
+    assert seeds == [42, 7, 42]
+    assert not account.events

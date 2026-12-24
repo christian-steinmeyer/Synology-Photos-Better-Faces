@@ -1,6 +1,7 @@
 """Headless multi-account pipeline. Configuration may come entirely from Compose."""
 from __future__ import annotations
 
+from itertools import product
 import json
 import logging
 import os
@@ -159,14 +160,37 @@ def run_pipeline(accounts: list[dict[str, Any]], *, data_root: Path, extract_lim
         raise RuntimeError("Failed accounts: " + ", ".join(failures))
 
 
+OUTLIER_OPTIONS = {
+    "min_detection": ("SPBF_OUTLIER_MIN_DETECTION", float, 0, 1),
+    "min_cluster_size": ("SPBF_OUTLIER_MIN_CLUSTER_SIZE", int, 2, None),
+    "max_similarity": ("SPBF_OUTLIER_MAX_SIMILARITY", float, -1, 1),
+    "min_remaining": ("SPBF_OUTLIER_MIN_REMAINING", int, 1, None),
+    "min_cohesion": ("SYNOPTICON_CROSSREF__MIN_COHESION", float, -1, 1),
+}
+
+
+def _outlier_overrides(args):
+    options = {
+        spec[0]: dict.fromkeys(getattr(args, name))
+        for name, spec in OUTLIER_OPTIONS.items() if getattr(args, name, None)
+    }
+    for values in product(*options.values()):
+        yield dict(zip(options, map(str, values), strict=True))
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Headless multi-account Synopticon")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview", "calibrate-outliers"):
+    for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
         commands.add_parser(name)
     route_parser = commands.add_parser("calibrate-routing")
     route_parser.add_argument("--floors", nargs="+", type=float, help="confidence thresholds in [0, 1]")
+    route_parser.add_argument("--seeds", nargs="+", type=int, help="holdout seeds (default 42)")
+    outliers = commands.add_parser("calibrate-outliers", description="Evaluate each threshold combination")
+    for name, (_, kind, low, high) in OUTLIER_OPTIONS.items():
+        bounds = f"[{low}, {high}]" if high is not None else f">= {low}"
+        outliers.add_argument("--" + name.replace("_", "-"), nargs="+", type=kind, help=bounds)
     snapshot = commands.add_parser("face-snapshot", help="read live photo annotations and person metadata")
     snapshot.add_argument("account")
     snapshot.add_argument("space", choices=["personal", "shared"])
@@ -183,6 +207,15 @@ def main(argv: list[str] | None = None) -> int:
     if floors and any(not 0 <= f <= 1 for f in floors):
         parser.error("--floors must be in [0, 1]")
     sweep = ["--floors", *map(str, floors)] if floors else []
+    if args.command == "calibrate-routing" and args.seeds:
+        if min(args.seeds) < 0:
+            parser.error("--seeds must be nonnegative")
+        sweep.extend(["--seeds", *map(str, dict.fromkeys(args.seeds))])
+    if args.command == "calibrate-outliers":
+        for name, (_, _, low, high) in OUTLIER_OPTIONS.items():
+            for value in getattr(args, name) or ():
+                if not (low <= value and (high is None or value <= high)):
+                    parser.error(f"invalid value for --{name.replace('_', '-')}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_root = Path(os.environ.get("SPBF_DATA_DIR", "/data")).resolve()
     accounts = load_accounts()
@@ -225,10 +258,11 @@ def main(argv: list[str] | None = None) -> int:
                                env=env, check=True)
             else:
                 for sp in account["spaces"]:
-                    subprocess.run(
-                        [sys.executable, "-m", "spbf.native_review",
-                         args.command, "--space", sp, *sweep], env=env, check=True,
-                    )
+                    for overrides in _outlier_overrides(args):
+                        subprocess.run(
+                            [sys.executable, "-m", "spbf.native_review",
+                             args.command, "--space", sp, *sweep], env=env | overrides, check=True,
+                        )
         return 0
     # All downloaded weights live in the persistent models volume. The
     # upstream pipeline can run with SCRFD + ArcFace; YOLO and the other

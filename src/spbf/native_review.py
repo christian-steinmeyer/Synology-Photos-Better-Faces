@@ -1092,7 +1092,10 @@ def main(argv=None) -> int:
     parser.add_argument("command", choices=["run", "preview", "report", "calibrate-outliers", "calibrate-routing"])
     parser.add_argument("--space", choices=["personal", "shared"])
     parser.add_argument("--floors", type=float, nargs="+")
+    parser.add_argument("--seeds", type=int, nargs="+")
     args = parser.parse_args(argv)
+    if args.seeds and (args.command != "calibrate-routing" or min(args.seeds) < 0):
+        parser.error("--seeds requires calibrate-routing and nonnegative integers")
     if args.floors and (args.command != "calibrate-routing" or any(not 0 <= f <= 1 for f in args.floors)):
         parser.error("--floors requires calibrate-routing and values in [0, 1]")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1123,9 +1126,11 @@ def main(argv=None) -> int:
             from .native_pipeline import calibrate_routing
             _journal(conn)
             for space in spaces:
-                metrics = calibrate_routing(conn, settings, space, policy, args.floors)
-                print(json.dumps({"account": Path(settings.storage.data_dir).name,
-                                  "space": space, "metrics": metrics}, sort_keys=True))
+                for seed in dict.fromkeys(args.seeds or [42]):
+                    metrics = calibrate_routing(conn, settings, space, policy, args.floors, seed=seed)
+                    print(json.dumps({"account": Path(settings.storage.data_dir).name,
+                                      "space": space, "seed": seed, "metrics": metrics},
+                                     sort_keys=True), flush=True)
             return 0
         if args.command == "run" and policy.write and (
                 policy.native_review or policy.auto_assign or policy.outlier_review):
