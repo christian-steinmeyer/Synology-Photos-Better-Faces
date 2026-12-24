@@ -224,3 +224,46 @@ def test_lost_acknowledgement_never_replays_move(library, monkeypatch):
     monkeypatch.setattr(review, "_separate_unnamed", original)
     assert lib.run()["face_writes"] == 0
     assert len(lib.calls) == 1
+
+
+def test_calibration_explains_every_face(library):
+    import json
+
+    lib = library
+    lib.conn.execute("INSERT INTO persons VALUES ('personal',8,'Bob',0)")
+    lib.conn.execute("UPDATE syno_faces SET person_id=8 WHERE space='personal' AND photo_id>7")
+    diagnostics = {}
+    args = lib.conn, lib.settings, "personal", lib.policy.outliers
+    metrics = outliers.discover(*args, calibrate=True, diagnostics=diagnostics)
+    assert metrics == outliers.discover(*args, calibrate=True)
+    assert "Alice" not in json.dumps(diagnostics, allow_nan=False)
+    for mode, detail in diagnostics.items():
+        rows = detail["faces"]
+        assert len(rows) == 12
+        assert sum(r["corrupted"] for r in rows) == metrics[mode]["corrupted"]
+        assert all(r["detection"] == .99 and "retention" in r["reasons"] for r in rows)
+        assert all("similarity" in r and "cohesion" in r and "cluster_size" in r for r in rows)
+        assert all(r["selected"] == (not r["reasons"]) for r in rows)
+    assert not lib.calls
+
+
+def test_reassignment_and_threshold_failures_are_reported_together():
+    import numpy as np
+
+    key = ("personal", 7)
+    trace = {1: {}}
+    moved = list(outliers._select(
+        1, "personal", outliers.Thresholds(), .8, np.array([1, 2]), np.eye(2),
+        {1: key, 2: key}, {1: 11, 2: 12}, {key: "Private"}, {1: .6},
+        {1: (1, 2, .5, key)}, {1}, trace,
+    ))
+    assert not moved
+    row = trace[1]
+    assert set(row["reasons"]) == {
+        "reassign_proposed", "retention", "cluster_size", "cohesion", "mapped_to_source", "detection",
+    }
+    assert row["similarity"] == 0
+    assert row["cohesion"] == .5
+    assert row["detection"] == .6
+    assert row["cluster_size"] == 2
+    assert row["remaining_if_moved"] == 1

@@ -213,3 +213,12 @@ def test_invalid_assignment_floor(value):
     from spbf.routing import validate
     with pytest.raises(ValueError, match="assignment_floors"):
         validate({"personal:cluster:scrfd": value})
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-0.1", "1.01"])
+def test_invalid_routing_floor(value):
+    from spbf.headless import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["calibrate-routing", "--floors", value])
+    assert exc.value.code == 2

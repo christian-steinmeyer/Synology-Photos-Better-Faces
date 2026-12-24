@@ -1091,7 +1091,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native Synology Photos headless writer")
     parser.add_argument("command", choices=["run", "preview", "report", "calibrate-outliers", "calibrate-routing"])
     parser.add_argument("--space", choices=["personal", "shared"])
+    parser.add_argument("--floors", type=float, nargs="+")
     args = parser.parse_args(argv)
+    if args.floors and (args.command != "calibrate-routing" or any(not 0 <= f <= 1 for f in args.floors)):
+        parser.error("--floors requires calibrate-routing and values in [0, 1]")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = load_settings()
     conn = store.connect(settings)
@@ -1103,9 +1106,12 @@ def main(argv=None) -> int:
             if args.space is None:
                 parser.error("--space is required for calibration")
             rule = native_outliers.Thresholds.from_env()
-            metrics = native_outliers.discover(conn, settings, args.space, rule, calibrate=True)
+            diagnostics = {}
+            metrics = native_outliers.discover(conn, settings, args.space, rule, calibrate=True,
+                                               diagnostics=diagnostics)
             print(json.dumps({"account": Path(settings.storage.data_dir).name, "space": args.space,
-                              "thresholds": asdict(rule), "metrics": metrics}, sort_keys=True))
+                              "thresholds": {**asdict(rule), "min_cohesion": settings.crossref.min_cohesion},
+                              "metrics": metrics, "diagnostics": diagnostics}, sort_keys=True, allow_nan=False))
             return 0
         from spbf.native_pipeline import invoke
 
@@ -1117,7 +1123,7 @@ def main(argv=None) -> int:
             from .native_pipeline import calibrate_routing
             _journal(conn)
             for space in spaces:
-                metrics = calibrate_routing(conn, settings, space, policy)
+                metrics = calibrate_routing(conn, settings, space, policy, args.floors)
                 print(json.dumps({"account": Path(settings.storage.data_dir).name,
                                   "space": space, "metrics": metrics}, sort_keys=True))
             return 0
