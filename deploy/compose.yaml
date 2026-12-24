@@ -44,6 +44,7 @@ services:
       SPBF_AUTO_ASSIGN_ENABLED: "false"
       SPBF_CALIBRATION_APPROVED: "false"
       SPBF_MAX_WRITES: "20"
+      SPBF_REVIEW_MIN_PHOTOS: "2"
       SPBF_MAX_GROUP_FACES: "200"
 
       # Upstream pipeline configuration (all settings support this env syntax).
