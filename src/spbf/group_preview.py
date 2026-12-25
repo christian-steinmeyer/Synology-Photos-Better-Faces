@@ -144,28 +144,38 @@ def _render(out, root, space, trials):
                 f"<p>Source cluster {group['cluster_id']} · Rejected for {reason}</p><section>"
             )
             for fid, photo in zip(ids, group["photo_ids"], strict=True):
-                crop = _crop(root, fid)
-                out.write("<figure>")
-                out.write(
-                    f'<img loading="lazy" alt="Face {fid}" src="data:image/jpeg;base64,{crop}">'
-                    if crop
-                    else "<span>Crop unavailable</span>"
-                )
-                out.write(
-                    f"<figcaption>Face {fid} · Photo {photo}</figcaption></figure>"
-                )
+                figure(out, root, fid, photo)
             out.write('</section><a href="#top">Thresholds ↑</a></article>')
     out.write("</html>")
 
 
+def figure(out, root, fid, photo, caption=""):
+    if caption:
+        caption = " · " + caption
+    crop = _crop(root, fid)
+    out.write("<figure>")
+    out.write(
+        f'<img loading="lazy" alt="Face {fid}" src="data:image/jpeg;base64,{crop}">'
+        if crop
+        else "<span>Crop unavailable</span>"
+    )
+    out.write(
+        f"<figcaption>Face {fid} · Photo {photo}{escape(caption)}</figcaption></figure>"
+    )
+
+
 def write_html(path, root, space, trials):
+    write_private(path, _render, root, space, trials)
+
+
+def write_private(path, render, *args):
     # Embedded crops make this a private account artifact.
     with NamedTemporaryFile(
         mode="w", dir=path.parent, encoding="utf-8", delete=False
     ) as out:
         tmp = Path(out.name)
         try:
-            _render(out, root, space, trials)
+            render(out, *args)
             out.close()
             tmp.replace(path)
         finally:

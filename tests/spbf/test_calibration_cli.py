@@ -105,3 +105,14 @@ def test_clustering_options(commands):
         with pytest.raises(SystemExit):
             headless.main(["calibrate-clustering", option, "nan"])
     assert len(commands) == 1
+
+
+def test_compare_clustering_options(commands):
+    headless.main(["compare-clustering", "--edge", ".52", "--margin", ".1"])
+    assert json.loads(commands[0][0][0]) == {
+        "edge": .52, "margin": .1, "support": .45, "pair_floor": .4
+    }
+    for args in (["--support", "nan"], ["--edge", "2"], ["--pair-floor", ".7"]):
+        with pytest.raises(SystemExit):
+            headless.main(["compare-clustering", *args])
+    assert len(commands) == 1

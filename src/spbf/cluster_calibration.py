@@ -112,10 +112,7 @@ def _review_stats(groups, indices, sims, photos, similarity, floor, policy):
     }
 
 
-def calibrate(conn, settings, space, edges, floors):
-    if settings.clustering.algorithm != "chinese_whispers":
-        raise ValueError("Edge calibration requires Chinese Whispers")
-    policy = review.Policy.from_env(require_calibration=False)
+def load_partition(conn, settings, space):
     meta = crossref._load_face_meta(conn)
     # Sync and extraction can precede the first native review.
     tables = {
@@ -128,6 +125,14 @@ def calibrate(conn, settings, space, edges, floors):
     data = pipeline._partition(
         conn, settings, [space], meta, excluded, review_tables=tables
     )
+    return meta, labels, native, data
+
+
+def calibrate(conn, settings, space, edges, floors):
+    if settings.clustering.algorithm != "chinese_whispers":
+        raise ValueError("Edge calibration requires Chinese Whispers")
+    policy = review.Policy.from_env(require_calibration=False)
+    meta, labels, native, data = load_partition(conn, settings, space)
     ids, vectors, indices, sims = data
     truth = [labels.get(int(fid)) for fid in ids]
     photos = [meta[int(fid)]["photo_id"] for fid in ids]
