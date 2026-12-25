@@ -772,3 +772,51 @@ def test_routing_seed_reaches_holdout(account, tmp_settings, monkeypatch):
     assert pipeline.calibrate_routing(*args, seed=42) == default
     assert seeds == [42, 7, 42]
     assert not account.events
+
+
+def test_small_group_survives_person_minimum_and_retry(partial_group, tmp_settings):
+    tmp_settings.crossref.new_person_min_faces = 8
+    tmp_settings.crossref.new_person_min_photos = 8
+    a = partial_group
+    assert a.run(live=False) == 0
+    assert len(a.plan()) == 3
+    assert len({r["review_id"] for r in a.plan()}) == 1
+    assert not a.calls
+    assert a.run() == a.run() == a.run() == 0
+    assert a.calls == [("add", 1, 77), ("separate", 1), ("add", 2, 90), ("add", 3, 90)]
+
+
+@pytest.mark.parametrize("reason", ["same_photo", "weak_pair", "oversized"])
+def test_conflicting_group_never_seeds(partial_group, tmp_settings, reason):
+    a = partial_group
+    if reason == "same_photo":
+        a.conn.execute("UPDATE faces SET photo_id=1, x=500 WHERE face_id=3")
+    elif reason == "weak_pair":
+        # A and C both match B but not one another.
+        for fid, y in ((1, .6), (3, -.6)):
+            a.conn.execute("UPDATE embeddings SET vec=? WHERE face_id=?",
+                           (struct.pack("ff", .8, y), fid))
+    a.conn.commit()
+    for live in (False, True):
+        policy = review.Policy(write=live, native_review=True, max_writes=1,
+                               max_faces_per_group=2 if reason == "oversized" else 200)
+        pipeline.invoke(a.conn, tmp_settings, [SPACE], policy, a.client if live else None)
+        report = json.loads((tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text())
+        assert not report["faces"]
+        group, = report["blocked_review_groups"]
+        assert group["reason"] == reason
+        assert sorted(group["local_face_ids"]) == [1, 2, 3]
+        assert group["photo_count"] == (2 if reason == "same_photo" else 3)
+        assert not a.calls
+
+
+def test_separate_native_minimum(partial_group, tmp_settings, monkeypatch):
+    monkeypatch.setenv("SPBF_REVIEW_MIN_PHOTOS", "4")
+    policy = review.Policy.from_env()
+    pipeline.invoke(partial_group.conn, tmp_settings, [SPACE], policy)
+    assert len({r["review_id"] for r in partial_group.plan()}) == 3
+    report = json.loads((tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text())
+    assert report["summary"]["review_grouping"] == {"below_review_minimum": 3}
+    monkeypatch.setenv("SPBF_REVIEW_MIN_PHOTOS", "1")
+    with pytest.raises(ValueError, match="SPBF_REVIEW_MIN_PHOTOS"):
+        review.Policy.from_env()

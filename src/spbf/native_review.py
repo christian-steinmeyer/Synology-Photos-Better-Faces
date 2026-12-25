@@ -46,6 +46,7 @@ class Policy:
     assignment_floors: dict[str, float] = field(default_factory=dict)
     max_writes: int = 20
     max_faces_per_group: int = 200
+    review_min_photos: int = 2
     reassign_review: bool = False
     outlier_review: bool = False
     outliers: native_outliers.Thresholds = native_outliers.Thresholds()
@@ -62,10 +63,13 @@ class Policy:
             **{attr: flag(name) for attr, name in SWITCHES.items()},
             assignment_floors=routing.validate(json.loads(os.getenv("SPBF_ASSIGNMENT_FLOORS", "{}"))),
             max_writes=int(os.getenv("SPBF_MAX_WRITES", "20")),
+            review_min_photos=int(os.getenv("SPBF_REVIEW_MIN_PHOTOS", "2")),
             max_faces_per_group=int(os.getenv("SPBF_MAX_GROUP_FACES", "200")),
         )
         if result.max_writes < 1 or result.max_faces_per_group < 1:
             raise ValueError("Write limits must be positive")
+        if result.review_min_photos < 2:
+            raise ValueError("SPBF_REVIEW_MIN_PHOTOS must be at least 2")
         if require_calibration and result.auto_assign and not result.calibrated:
             raise ValueError("Auto assignment requires explicit calibration approval")
         return result
@@ -1035,6 +1039,7 @@ def preview(conn, space: str, policy: Policy, settings=None, *, run_id=None,
             "switches": {name: getattr(policy, attr) for attr, name in SWITCHES.items()},
             "assignment_floors": policy.assignment_floors, "max_writes": policy.max_writes,
             "max_group_faces": policy.max_faces_per_group,
+            "review_min_photos": policy.review_min_photos,
             "summary": _summary(faces), "faces": faces}
 
 
