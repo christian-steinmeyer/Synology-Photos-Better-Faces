@@ -195,6 +195,19 @@ def main(argv: list[str] | None = None) -> int:
     hybrid.add_argument("--pair-floor", type=float, default=.30, help="Minimum similarity to each representative")
     hybrid.add_argument("--margin", type=float, default=.06, help="Minimum lead over competing groups")
     hybrid.add_argument("--core-floor", type=float, default=.50, help="Minimum similarity between representatives")
+    validity = commands.add_parser("calibrate-validity", help="Compare unknown groups with and without face screening")
+    validity.add_argument("--edge", type=float, default=.50)
+    validity.add_argument("--support", type=float, default=.36)
+    validity.add_argument("--pair-floor", type=float, default=.30)
+    validity.add_argument("--core-floor", type=float, default=.50)
+    validity.add_argument("--margin", type=float, default=.06)
+    validity.add_argument("--min-score", type=float, default=.75)
+    validity.add_argument("--min-secondary", type=float, default=.45)
+    validity.add_argument("--min-pixels", type=int, default=40)
+    validity.add_argument("--min-eye-ratio", type=float, default=.20, help="Eye separation relative to box width")
+    validity.add_argument("--max-nose-offset", type=float, default=.35, help="Horizontal nose offset in eye spans")
+    validity.add_argument("--allow-single-detector", action="store_true", help="Allow SCRFD-only detections")
+    validity.add_argument("--sample-size", type=int, default=60, help="Thumbnail sample per category")
     clusters = commands.add_parser("calibrate-clustering")
     clusters.add_argument("--edges", nargs="+", type=float, default=[.4, .45, .5, .55, .6])
     clusters.add_argument("--review-floors", nargs="+", type=float, default=[.5, .55, .6])
@@ -217,6 +230,16 @@ def main(argv: list[str] | None = None) -> int:
     exec_parser.add_argument("child", metavar="command", choices=EXEC_COMMANDS)
     exec_parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.command == "calibrate-validity":
+        options = {k: v for k, v in vars(args).items() if k != "command"}
+        if any(not 0 <= v <= 1 for v in (args.edge, args.min_score, args.min_secondary,
+                                          args.min_eye_ratio, args.max_nose_offset, args.core_floor,
+                                          args.support, args.pair_floor, args.margin)):
+            parser.error("validity scores and ratios must be in [0, 1]")
+        if args.pair_floor > args.support:
+            parser.error("--pair-floor must not exceed --support")
+        if args.min_pixels < 1 or args.sample_size < 0:
+            parser.error("invalid minimum size or sample count")
     if args.command in ("compare-clustering", "compare-hybrid"):
         options = {k: v for k, v in vars(args).items() if k != "command"}
         if any(v is not None and not 0 <= v <= 1 for k, v in options.items() if k != "edges") or any(
@@ -270,12 +293,15 @@ def main(argv: list[str] | None = None) -> int:
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")
         return 0
-    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering", "compare-clustering", "compare-hybrid"):
+    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering", "compare-clustering", "compare-hybrid", "calibrate-validity"):
         for account in accounts:
             env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":
                 subprocess.run([sys.executable, "-m", "synopticon", "check"],
                                env=env, check=True)
+            elif args.command == "calibrate-validity":
+                subprocess.run([sys.executable, "-m", "spbf.face_validity",
+                                json.dumps(options)], env=env, check=True)
             elif args.command in ("compare-clustering", "compare-hybrid"):
                 module = "spbf.hybrid" if args.command == "compare-hybrid" else "spbf.compare_clustering"
                 subprocess.run([sys.executable, "-m", module,
