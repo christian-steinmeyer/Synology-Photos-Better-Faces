@@ -116,3 +116,14 @@ def test_compare_clustering_options(commands):
         with pytest.raises(SystemExit):
             headless.main(["compare-clustering", *args])
     assert len(commands) == 1
+
+
+def test_hybrid_options(commands):
+    headless.main(["compare-hybrid", "--edges", ".42", ".5", "--support", ".38"])
+    options = json.loads(commands[0][0][0])
+    assert options["edges"] == [.42, .5]
+    assert options["support"] == .38
+    for args in (["--core-floor", "nan"], ["--edges", "-1"], ["--pair-floor", ".7"]):
+        with pytest.raises(SystemExit):
+            headless.main(["compare-hybrid", *args])
+    assert len(commands) == 1
