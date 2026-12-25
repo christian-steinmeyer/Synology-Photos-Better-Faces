@@ -406,31 +406,32 @@ def _group_conflict(conn, ids, meta, policy, anchors=()):
 
 
 def _route_unknowns(conn, fresh, labels, meta, policy):
-    """Preserve coherent unlabelled clusters independently of person creation."""
-    blocked = {}
+    """Keep infrequent unknowns in local clustering without seeding native review."""
+    blocked, deferred = {}, {}
     fresh.new_persons.clear()
     for cluster in fresh.clusters.values():
         members = sorted(int(fresh.face_ids[pos]) for pos in cluster.members)
         unknown = [f for f in members if f not in labels and f not in fresh.predicted_person]
         if not unknown:
             continue
-        if len(unknown) == len(members) and len(members) > 1:
-            reason = _group_conflict(conn, members, meta, policy)
-            if reason:
-                blocked.update(dict.fromkeys(members, reason))
-                continue
-            if len(members) >= policy.review_min_photos:
-                payload = dict(face_ids=members[:20], size=len(members),
-                               photo_count=len(members), suggested_name=None)
-                fresh.new_persons.append(dict(kind="new_person", payload=payload, confidence=None))
-                continue
-        for fid in unknown:
-            payload = dict(face_ids=[fid], singleton=True)
-            fresh.new_persons.append(dict(kind="new_person", payload=payload, confidence=None))
-    return blocked
+        if len(unknown) != len(members):
+            deferred.update(dict.fromkeys(unknown, "mixed_cluster"))
+            continue
+        reason = _group_conflict(conn, members, meta, policy) if len(members) > 1 else None
+        if reason:
+            blocked.update(dict.fromkeys(members, reason))
+            continue
+        # The conflict check guarantees one distinct photo per face in one space.
+        if len(members) < policy.review_min_photos:
+            deferred.update(dict.fromkeys(members, "below_review_minimum"))
+            continue
+        payload = {"face_ids": members[:20], "size": len(members),
+                   "photo_count": len(members), "suggested_name": None}
+        fresh.new_persons.append({"kind": "new_person", "payload": payload, "confidence": None})
+    return blocked, deferred
 
 
-def _continue_groups(conn, fresh, previous, policy, meta, projected, blocked):
+def _continue_groups(conn, fresh, previous, policy, meta, projected, blocked, deferred):
     """Reconnect an unambiguous surviving cluster to its original review and destination."""
     owners = defaultdict(set)
     completed = {}
@@ -499,6 +500,8 @@ def _continue_groups(conn, fresh, previous, policy, meta, projected, blocked):
             "suggested_name": None,
             "continuation": True,
         }
+        for fid in ids:
+            deferred.pop(fid, None)
         previous[_key("new_person", payload)] = rid
         fresh.new_persons.append({"kind": "new_person", "payload": payload, "confidence": None})
     return claimed
@@ -644,8 +647,11 @@ def _phases(conn, settings, spaces, policy, client, persist):
         for e in entries
         if client is None and policy.native_review and e["outcome"] == "write"
     }
-    blocked = _route_unknowns(conn, fresh, labels, meta, policy)
-    claimed = _continue_groups(conn, fresh, previous, policy, meta, projected, blocked)
+    minimum = max(policy.review_min_photos, settings.crossref.new_person_min_photos,
+                  settings.crossref.new_person_min_faces)
+    unknown_policy = replace(policy, review_min_photos=minimum)
+    blocked, deferred = _route_unknowns(conn, fresh, labels, meta, unknown_policy)
+    claimed = _continue_groups(conn, fresh, previous, unknown_policy, meta, projected, blocked, deferred)
     _invalidate_merges(conn, spaces, previous)
     fresh_run = _persist(conn, settings, fresh, previous)
     # Calibration needs the original partition including the disputed examples.
@@ -662,6 +668,10 @@ def _phases(conn, settings, spaces, policy, client, persist):
     if client is not None or persist:
         conn.commit()
     for plan in plans.values():
+        plan["unknown_review"] = {
+            "min_photos": minimum,
+            "deferred_faces": 0,
+        }
         plan["skipped_detections"] = []
         plan["blocked_review_groups"] = []
     cluster_by_face = {}
@@ -693,6 +703,9 @@ def _phases(conn, settings, spaces, policy, client, persist):
             continue
         if fid in blocked:
             reason = "review_group_" + blocked[fid]
+        elif fid in deferred:
+            reason = deferred[fid]
+            plans[info["space"]]["unknown_review"]["deferred_faces"] += 1
         elif fid in uncertain:
             reason = "unresolved_annotation_or_box"
         elif not crossref._confirmed(info) or not floor <= (row["det_score"] or 0) <= 1:
@@ -757,7 +770,9 @@ def invoke(conn, settings, spaces, policy, client=None, *, persist=False):
                 ",".join(summary["blocked_by"]) or "none",
                 dict(summary["outcomes"]),
             )
-        LOG.info("Planned %d faces in %s", len(plan["faces"]), space)
+        LOG.info("Planned %d faces in %s, deferred %d unknown faces locally (minimum %d photos)",
+                 len(plan["faces"]), space, plan["unknown_review"]["deferred_faces"],
+                 plan["unknown_review"]["min_photos"])
     if stats:
         print(json.dumps(stats, sort_keys=True))
     return int(any(s["failed"] for s in stats.values()))

@@ -287,10 +287,10 @@ def test_stale_synced_boxes_cannot_supply_votes(account):
     account.conn.execute("UPDATE photos SET synced_at=synced_at+1000 WHERE id<7")
     account.conn.commit()
     assert account.run(live=False) == 0
-    assert [(e["local_face_id"], e["mode"]) for e in account.plan()["faces"]] == [
-        (7, "unnamed_group")
-    ]
-    assert account.run(native_review=False) == 0
+    assert not account.plan()["faces"]
+    assert [(e["local_face_id"], e["reason"]) for e in account.plan()["skipped_detections"]
+            if e["local_face_id"] == 7] == [(7, "below_review_minimum")]
+    assert account.run(native_review=True) == 0
     assert not account.events
 
 
@@ -775,16 +775,48 @@ def test_routing_seed_reaches_holdout(account, tmp_settings, monkeypatch):
     assert not account.events
 
 
-def test_small_group_survives_person_minimum_and_retry(partial_group, tmp_settings):
-    tmp_settings.crossref.new_person_min_faces = 8
-    tmp_settings.crossref.new_person_min_photos = 8
+@pytest.mark.parametrize("faces,photos", [(8, 8), (3, 8), (8, 3)])
+def test_unknown_stays_local_until_eighth_photo(partial_group, tmp_settings, db_helpers, faces, photos):
+    tmp_settings.crossref.new_person_min_faces = faces
+    tmp_settings.crossref.new_person_min_photos = photos
     a = partial_group
+
+    def add(photo):
+        db_helpers.insert_photo(SPACE, photo)
+        fid = db_helpers.insert_face(SPACE, photo, 100, 100, 200, 200)
+        db_helpers.insert_embedding(fid, "arcface", [1.0, 0.0])
+        a.conn.execute("UPDATE faces SET det_score=.99 WHERE face_id=?", (fid,))
+        a.conn.commit()
+
+    for photo in range(4, 8):
+        add(photo)
+    assert a.run(live=False) == a.run() == 0
+    assert not a.plan() and not a.calls
+    assert a.conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0] == 7
+    assert a.conn.execute("SELECT COUNT(DISTINCT face_id) FROM cluster_members").fetchone()[0] == 7
+    assert not a.conn.execute("SELECT * FROM review_queue WHERE status='pending'").fetchall()
+    report = json.loads((tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text())
+    assert report["unknown_review"] == {"min_photos": 8, "deferred_faces": 7}
+
+    add(8)
     assert a.run(live=False) == 0
-    assert len(a.plan()) == 3
+    assert len(a.plan()) == 8
     assert len({r["review_id"] for r in a.plan()}) == 1
     assert not a.calls
-    assert a.run() == a.run() == a.run() == 0
-    assert a.calls == [("add", 1, 77), ("separate", 1), ("add", 2, 90), ("add", 3, 90)]
+    assert a.run() == a.run(budget=7) == 0
+    assert a.calls == [("add", 1, 77), ("separate", 1)] + [
+        ("add", i, 90) for i in range(2, 9)
+    ]
+
+
+def test_raising_minimum_supersedes_unwritten_group(partial_group, tmp_settings):
+    a = partial_group
+    assert a.run(enabled=False) == 0
+    assert len(a.plan()) == 3
+    tmp_settings.crossref.new_person_min_photos = 8
+    assert a.run() == 0
+    assert not a.plan() and not a.calls
+    assert a.conn.execute("SELECT status FROM review_queue").fetchone()[0] == "superseded"
 
 
 @pytest.mark.parametrize("reason", ["same_photo", "weak_pair", "oversized"])
@@ -826,9 +858,9 @@ def test_separate_native_minimum(partial_group, tmp_settings, monkeypatch):
     monkeypatch.setenv("SPBF_REVIEW_MIN_PHOTOS", "4")
     policy = review.Policy.from_env()
     pipeline.invoke(partial_group.conn, tmp_settings, [SPACE], policy)
-    assert len({r["review_id"] for r in partial_group.plan()}) == 3
+    assert not partial_group.plan()
     report = json.loads((tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text())
-    assert report["summary"]["review_grouping"] == {"below_review_minimum": 3}
+    assert report["unknown_review"] == {"min_photos": 4, "deferred_faces": 3}
     monkeypatch.setenv("SPBF_REVIEW_MIN_PHOTOS", "1")
     with pytest.raises(ValueError, match="SPBF_REVIEW_MIN_PHOTOS"):
         review.Policy.from_env()
@@ -862,3 +894,18 @@ def test_recovery_html_and_custom_floors(partial_group, tmp_settings, monkeypatc
     pipeline.invoke(a.conn, tmp_settings, [SPACE], review.Policy(), persist=True)
     assert "recovered_review_groups" not in json.loads(path.read_text())
     assert not a.calls
+
+
+def test_unknowns_cannot_borrow_appearances_from_predictions_or_labels():
+    fresh = SimpleNamespace(
+        clusters={1: SimpleNamespace(members=list(range(8)))},
+        face_ids=list(range(8)),
+        predicted_person={1: (SPACE, 10)},
+        new_persons=[{"kind": "new_person"}],
+    )
+    blocked, deferred = pipeline._route_unknowns(
+        None, fresh, {0: (SPACE, 10)}, {}, review.Policy(review_min_photos=8)
+    )
+    assert not blocked and not fresh.new_persons
+    assert deferred == dict.fromkeys(range(2, 8), "mixed_cluster")
+    assert fresh.predicted_person == {1: (SPACE, 10)}
