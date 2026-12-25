@@ -94,3 +94,14 @@ def test_bad_sweeps_fail_before_start(commands, option, value):
         headless.main([command, option, value])
     assert exc.value.code == 2
     assert not commands
+
+
+def test_clustering_options(commands):
+    headless.main(
+        ["calibrate-clustering", "--edges", ".4", ".6", "--review-floors", ".55"]
+    )
+    assert json.loads(commands[0][0][0]) == [[0.4, 0.6], [0.55]]
+    for option in ("--edges", "--review-floors"):
+        with pytest.raises(SystemExit):
+            headless.main(["calibrate-clustering", option, "nan"])
+    assert len(commands) == 1

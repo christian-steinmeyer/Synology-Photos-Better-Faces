@@ -184,6 +184,9 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
         commands.add_parser(name)
+    clusters = commands.add_parser("calibrate-clustering")
+    clusters.add_argument("--edges", nargs="+", type=float, default=[.4, .45, .5, .55, .6])
+    clusters.add_argument("--review-floors", nargs="+", type=float, default=[.5, .55, .6])
     route_parser = commands.add_parser("calibrate-routing")
     route_parser.add_argument("--floors", nargs="+", type=float, help="confidence thresholds in [0, 1]")
     route_parser.add_argument("--seeds", nargs="+", type=int, help="holdout seeds (default 42)")
@@ -203,6 +206,10 @@ def main(argv: list[str] | None = None) -> int:
     exec_parser.add_argument("child", metavar="command", choices=EXEC_COMMANDS)
     exec_parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.command == "calibrate-clustering" and any(
+        not 0 <= v <= 1 for v in args.edges + args.review_floors
+    ):
+        parser.error("clustering thresholds must be in [0, 1]")
     floors = getattr(args, "floors", None)
     if floors and any(not 0 <= f <= 1 for f in floors):
         parser.error("--floors must be in [0, 1]")
@@ -244,12 +251,15 @@ def main(argv: list[str] | None = None) -> int:
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")
         return 0
-    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing"):
+    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering"):
         for account in accounts:
             env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":
                 subprocess.run([sys.executable, "-m", "synopticon", "check"],
                                env=env, check=True)
+            elif args.command == "calibrate-clustering":
+                subprocess.run([sys.executable, "-m", "spbf.cluster_calibration",
+                                json.dumps([args.edges, args.review_floors])], env=env, check=True)
             elif args.command == "evaluate":
                 subprocess.run([sys.executable, "-m", "synopticon", "eval", "holdout"],
                                env=env, check=True)
