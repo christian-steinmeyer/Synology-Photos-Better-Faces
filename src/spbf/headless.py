@@ -184,6 +184,11 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("once", "daemon", "accounts", "check", "evaluate", "preview"):
         commands.add_parser(name)
+    compare = commands.add_parser("compare-clustering", help="Benchmark local face partitions without writeback")
+    compare.add_argument("--edge", type=float, help="Override the configured graph and core similarity floor")
+    compare.add_argument("--support", type=float, default=.45, help="Minimum mean similarity to core neighbours")
+    compare.add_argument("--pair-floor", type=float, default=.40, help="Minimum similarity to every group member")
+    compare.add_argument("--margin", type=float, default=.08, help="Minimum lead over competing groups")
     clusters = commands.add_parser("calibrate-clustering")
     clusters.add_argument("--edges", nargs="+", type=float, default=[.4, .45, .5, .55, .6])
     clusters.add_argument("--review-floors", nargs="+", type=float, default=[.5, .55, .6])
@@ -206,6 +211,12 @@ def main(argv: list[str] | None = None) -> int:
     exec_parser.add_argument("child", metavar="command", choices=EXEC_COMMANDS)
     exec_parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.command == "compare-clustering":
+        options = {k: v for k, v in vars(args).items() if k != "command"}
+        if any(v is not None and not 0 <= v <= 1 for v in options.values()):
+            parser.error("comparison thresholds must be in [0, 1]")
+        if args.pair_floor > args.support:
+            parser.error("--pair-floor must not exceed --support")
     if args.command == "calibrate-clustering" and any(
         not 0 <= v <= 1 for v in args.edges + args.review_floors
     ):
@@ -251,12 +262,15 @@ def main(argv: list[str] | None = None) -> int:
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")
         return 0
-    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering"):
+    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering", "compare-clustering"):
         for account in accounts:
             env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":
                 subprocess.run([sys.executable, "-m", "synopticon", "check"],
                                env=env, check=True)
+            elif args.command == "compare-clustering":
+                subprocess.run([sys.executable, "-m", "spbf.compare_clustering",
+                                json.dumps(options)], env=env, check=True)
             elif args.command == "calibrate-clustering":
                 subprocess.run([sys.executable, "-m", "spbf.cluster_calibration",
                                 json.dumps([args.edges, args.review_floors])], env=env, check=True)

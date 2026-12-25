@@ -21,14 +21,14 @@ def pair_scores(conn, ids, photos, space):
     return similarity
 
 
-def subdivide(group, indices, sims, compatible, limit):
+def subdivide(group, indices, sims, compatible, limit, *, min_edge=-float("inf")):
     """Greedy strongest-edge merges, requiring every cross-pair to pass."""
     owner = {i: [i] for i in group}
     edges = [
         (float(score), i, int(j))
         for i in group
         for j, score in zip(indices[i], sims[i], strict=True)
-        if j in owner and i != j
+        if j in owner and i != j and score >= min_edge
     ]
     for _, i, j in sorted(edges, reverse=True):
         left, right = owner[i], owner[j]
