@@ -239,7 +239,7 @@ def test_calibration_explains_every_face(library):
     assert "Alice" not in json.dumps(diagnostics, allow_nan=False)
     for mode, detail in diagnostics.items():
         rows = detail["faces"]
-        assert len(rows) == 12
+        assert len(rows) == (8 if mode == "unknown_identity" else 12)
         assert sum(r["corrupted"] for r in rows) == metrics[mode]["corrupted"]
         assert all(r["detection"] == .99 and "retention" in r["reasons"] for r in rows)
         assert all("similarity" in r and "cohesion" in r and "cluster_size" in r for r in rows)
@@ -267,3 +267,49 @@ def test_reassignment_and_threshold_failures_are_reported_together():
     assert row["detection"] == .6
     assert row["cluster_size"] == 2
     assert row["remaining_if_moved"] == 1
+
+
+def test_unknown_identity_hides_all_references_and_keeps_vectors(library, monkeypatch):
+    lib = library
+    lib.conn.execute("INSERT INTO persons VALUES ('personal',8,'Bob',0)")
+    lib.conn.execute("UPDATE syno_faces SET person_id=8 WHERE space='personal' AND photo_id<=2")
+    lib.conn.execute("INSERT INTO person_photos VALUES ('personal',99,8)")
+    lib.settings.crossref.min_labeled = 5
+    original = outliers.crossref._crossref_core
+    seen = []
+    hidden = ("personal", 8)
+
+    def capture(ids, vectors, partition, tags, settings, meta, photos, **kwargs):
+        if hidden not in kwargs["known_persons"]:
+            seen.append(True)
+            assert hidden not in tags.values()
+            assert all(row[:2] != hidden for row in photos)
+            assert {1, 2}.issubset(ids)
+            injected, = {1, 2}.intersection(tags)
+            assert tags[injected] == ("personal", 7)
+            assert {1, 2}.intersection(kwargs["syno_face_ids"]) == {injected}
+            assert ("personal", 7, injected) in photos
+            assert tags[13] == ("shared", 7)
+        return original(ids, vectors, partition, tags, settings, meta, photos, **kwargs)
+
+    monkeypatch.setattr(outliers.crossref, "_crossref_core", capture)
+    before = lib.conn.total_changes
+    diagnostics = {}
+    metrics = outliers.discover(lib.conn, lib.settings, "personal", lib.policy.outliers,
+                                calibrate=True, diagnostics=diagnostics)
+    assert seen == [True]
+    assert metrics["unknown_identity"] == dict(corrupted=1, corrupted_moved=1, correct=10, correct_moved=0)
+    detail = diagnostics["unknown_identity"]
+    assert detail["hidden_identities"] == detail["withheld_controls"] == 1
+    assert detail["corrupted_reassign_proposed"] == 0
+    assert len(detail["faces"]) == 11
+    assert lib.conn.total_changes == before
+    assert not lib.calls
+
+
+def test_unknown_identity_needs_two_people_in_same_space(library):
+    diagnostics = {}
+    metrics = outliers.discover(library.conn, library.settings, "personal", library.policy.outliers,
+                                calibrate=True, diagnostics=diagnostics)
+    assert metrics["unknown_identity"]["corrupted"] == 0
+    assert diagnostics["unknown_identity"]["status"] == "insufficient_identities"

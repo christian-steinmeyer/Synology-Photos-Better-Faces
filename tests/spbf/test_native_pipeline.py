@@ -734,11 +734,11 @@ def test_outlier_calibration_rechecks_saved_cluster_evidence(account, tmp_settin
 
     def pool_sizes():
         metrics = discover(h.conn, tmp_settings, SPACE, Thresholds(), calibrate=True)
-        return {m["correct"] + m["corrupted"] for m in metrics.values()}
+        return {mode: m["correct"] + m["corrupted"] for mode, m in metrics.items()}
 
-    assert pool_sizes() == {6}
+    assert pool_sizes() == {"random": 6, "lookalike": 6, "unknown_identity": 5}
     h.conn.execute("UPDATE annotation_assessments SET verdict='uncertain' WHERE face_id=1")
-    assert pool_sizes() == {1}
+    assert pool_sizes() == {"random": 1, "lookalike": 1, "unknown_identity": 1}
     assert not account.events
 
 
