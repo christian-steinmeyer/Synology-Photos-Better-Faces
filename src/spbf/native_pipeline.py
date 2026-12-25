@@ -17,7 +17,10 @@ from synopticon.syno import foto
 LOG = logging.getLogger("spbf.pipeline")
 
 
-def _annotations(conn, settings, meta):
+_REVIEW_TABLES = frozenset({"spbf_native_journal", "spbf_review_members"})
+
+
+def _annotations(conn, settings, meta, *, review_tables=_REVIEW_TABLES):
     """Only unambiguous native boxes may vote. Never promote a fallback to a new face."""
     labels, native = crossref.label_faces_with_ids(conn, settings)
     boxes = defaultdict(list)
@@ -37,7 +40,7 @@ def _annotations(conn, settings, meta):
     prior = {
         (r["space"], r["photo_id"], r["syno_face_id"])
         for r in conn.execute("SELECT space, photo_id, syno_face_id FROM spbf_native_journal")
-    }
+    } if "spbf_native_journal" in review_tables else set()
     for fid, info in meta.items():
         key = info["space"], info["photo_id"]
         box = info["bbox_norm"]
@@ -88,7 +91,7 @@ def _release_unwritten_assignments(conn, spaces):
             conn.execute("DELETE FROM spbf_review_members WHERE space=? AND review_id=?", key)
 
 
-def _partition(conn, settings, spaces, meta, excluded):
+def _partition(conn, settings, spaces, meta, excluded, *, review_tables=_REVIEW_TABLES):
     ids, vectors = graph.load_fused(conn, settings)
     floor = max(0.5, settings.detection.scrfd_score)
     valid = {
@@ -100,12 +103,10 @@ def _partition(conn, settings, spaces, meta, excluded):
         if r["space"] in spaces and crossref._confirmed(meta.get(r["face_id"]))
     }
     valid.difference_update(excluded)
-    valid.difference_update(
-        r[0]
-        for r in conn.execute("""
-        SELECT local_face_id FROM spbf_native_journal UNION SELECT face_id FROM spbf_review_members
-    """)
-    )
+    if "spbf_native_journal" in review_tables:
+        valid.difference_update(r[0] for r in conn.execute("SELECT local_face_id FROM spbf_native_journal"))
+    if "spbf_review_members" in review_tables:
+        valid.difference_update(r[0] for r in conn.execute("SELECT face_id FROM spbf_review_members"))
     keep = np.array([int(f) in valid for f in ids], dtype=bool)
     keep &= np.isclose(np.einsum("ij,ij->i", vectors, vectors), 1, atol=1e-5)
     ids, vectors = ids[keep], vectors[keep]
