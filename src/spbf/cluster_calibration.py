@@ -5,7 +5,6 @@ import sqlite3
 import sys
 from collections import Counter
 from contextlib import closing
-from functools import lru_cache
 
 import numpy as np
 
@@ -14,7 +13,7 @@ from synopticon.config import load_settings
 
 from . import native_pipeline as pipeline
 from . import native_review as review
-from . import nonfaces
+from . import nonfaces, subgroups
 
 
 def _distribution(values):
@@ -75,26 +74,6 @@ def _quality(groups, truth, photos):
     }
 
 
-def _subgroups(group, indices, sims, compatible, limit):
-    """Greedy strongest-edge merges, requiring every cross-pair to pass."""
-    owner = {i: [i] for i in group}
-    edges = [
-        (float(score), i, int(j))
-        for i in group
-        for j, score in zip(indices[i], sims[i], strict=True)
-        if j in owner and i != j
-    ]
-    for _, i, j in sorted(edges, reverse=True):
-        left, right = owner[i], owner[j]
-        if left is right or len(left) + len(right) > limit:
-            continue
-        if all(compatible(a, b) for a in left for b in right):
-            left.extend(right)
-            for pos in right:
-                owner[pos] = left
-    return [members for i, members in owner.items() if members[0] == i]
-
-
 def _review_stats(groups, indices, sims, photos, similarity, floor, policy):
     blocked = Counter()
     eligible, split = [], []
@@ -116,7 +95,9 @@ def _review_stats(groups, indices, sims, photos, similarity, floor, policy):
                 eligible.append(len(group))
             continue
         blocked[reason] += len(group)
-        parts = _subgroups(group, indices, sims, compatible, policy.max_faces_per_group)
+        parts = subgroups.subdivide(
+            group, indices, sims, compatible, policy.max_faces_per_group
+        )
         split.extend(
             len(part) for part in parts if len(part) >= policy.review_min_photos
         )
@@ -152,18 +133,7 @@ def calibrate(conn, settings, space, edges, floors):
     photos = [meta[int(fid)]["photo_id"] for fid in ids]
     person_photos = crossref._load_person_photos(conn)
 
-    @lru_cache(maxsize=4096)
-    def evidence(i):
-        face = review.ReviewFace(0, int(ids[i]), photos[i], None)
-        return review._evidence(conn, face, space, None)
-
-    @lru_cache(maxsize=100000)
-    def similarity(i, j):
-        a, b = evidence(i), evidence(j)
-        if not a or a.keys() != b.keys():
-            return -1.0
-        return min(float(a[k] @ b[k]) for k in a)
-
+    similarity = subgroups.pair_scores(conn, ids, photos, space)
     baseline = settings.clustering.edge_threshold
     sweeps = []
     for edge in sorted({baseline, *edges}):
