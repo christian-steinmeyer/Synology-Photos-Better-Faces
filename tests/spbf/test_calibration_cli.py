@@ -127,3 +127,14 @@ def test_hybrid_options(commands):
         with pytest.raises(SystemExit):
             headless.main(["compare-hybrid", *args])
     assert len(commands) == 1
+
+
+def test_validity_options(commands):
+    headless.main(["calibrate-validity", "--allow-single-detector", "--min-score", ".8"])
+    options = json.loads(commands[0][0][0])
+    assert options["allow_single_detector"] and options["min_score"] == .8
+    for args in (["--min-secondary", "nan"], ["--min-pixels", "0"], ["--max-nose-offset", "2"],
+                 ["--sample-size", "-1"], ["--support", ".1"]):
+        with pytest.raises(SystemExit):
+            headless.main(["calibrate-validity", *args])
+    assert len(commands) == 1
