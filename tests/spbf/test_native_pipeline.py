@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from spbf import native_pipeline as pipeline
 from spbf import native_review as review
@@ -804,6 +805,17 @@ def test_conflicting_group_never_seeds(partial_group, tmp_settings, reason):
         report = json.loads((tmp_settings.storage.data_dir / "spbf-preview-personal.json").read_text())
         assert not report["faces"]
         group, = report["blocked_review_groups"]
+        if live:
+            assert "recovered_review_groups" not in report
+        else:
+            strict, relaxed = report["recovered_review_groups"]
+            assert [strict["floor"], relaxed["floor"]] == [0.6, 0.55]
+            for trial in (strict, relaxed):
+                suggestion, = trial["groups"]
+                assert trial["face_count"] == len(set(suggestion["photo_ids"])) == 2
+                assert suggestion["reason"] == reason
+                assert suggestion["cluster_id"] == group["cluster_id"]
+                assert suggestion["min_similarity"] >= trial["floor"]
         assert group["reason"] == reason
         assert sorted(group["local_face_ids"]) == [1, 2, 3]
         assert group["photo_count"] == (2 if reason == "same_photo" else 3)
@@ -820,3 +832,33 @@ def test_separate_native_minimum(partial_group, tmp_settings, monkeypatch):
     monkeypatch.setenv("SPBF_REVIEW_MIN_PHOTOS", "1")
     with pytest.raises(ValueError, match="SPBF_REVIEW_MIN_PHOTOS"):
         review.Policy.from_env()
+
+
+def test_recovery_html_and_custom_floors(partial_group, tmp_settings, monkeypatch):
+    a = partial_group
+    monkeypatch.setenv("SPBF_PREVIEW_RECOVERY_FLOORS", "0.56,0.61,0.56")
+    a.conn.execute("UPDATE embeddings SET vec=? WHERE face_id=3",
+                   (struct.pack("ff", .58, (1 - .58**2)**.5),))
+    a.conn.commit()
+    folder = tmp_settings.storage.crops_dir / "01"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "1_ctx.jpg").write_bytes(b"broken")
+    Image.new("RGB", (20, 20)).save(folder / "1.jpg")
+    path = tmp_settings.storage.data_dir / "spbf-preview-personal.json"
+    pipeline.invoke(a.conn, tmp_settings, [SPACE], review.Policy())
+    report = json.loads(path.read_text())
+    assert not report["faces"]
+    strict, relaxed = report["recovered_review_groups"]
+    assert [strict["face_count"], relaxed["face_count"]] == [2, 3]
+    assert relaxed["groups"][0]["min_similarity"] == pytest.approx(.58)
+    html = path.with_suffix(".html").read_text()
+    assert "weak pair" in html and "Minimum 0.5800" in html
+    assert html.count("data:image/jpeg;base64,") == 2
+    assert "Crop unavailable" in html
+    assert not a.conn.execute("SELECT * FROM review_queue").fetchall()
+    monkeypatch.setenv("SPBF_PREVIEW_RECOVERY_FLOORS", "nan")
+    with pytest.raises(ValueError, match="SPBF_PREVIEW_RECOVERY_FLOORS"):
+        pipeline.invoke(a.conn, tmp_settings, [SPACE], review.Policy())
+    pipeline.invoke(a.conn, tmp_settings, [SPACE], review.Policy(), persist=True)
+    assert "recovered_review_groups" not in json.loads(path.read_text())
+    assert not a.calls

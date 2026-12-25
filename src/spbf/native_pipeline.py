@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import named_groups, native_outliers, native_persistence, nonfaces
+from . import group_preview, named_groups, native_outliers, native_persistence, nonfaces
 from . import native_review as review
 from synopticon.cluster import crossref, graph
 from synopticon.db import store
@@ -451,7 +451,7 @@ def _continue_groups(conn, fresh, previous, policy, meta, projected, blocked):
             (rid,),
         ).fetchall()
     if not owners:
-        return
+        return set()
     assigned = {a["payload"]["face_id"] for a in fresh.assigns}
     by_review = defaultdict(list)
     claimed = set()
@@ -501,6 +501,7 @@ def _continue_groups(conn, fresh, previous, policy, meta, projected, blocked):
         }
         previous[_key("new_person", payload)] = rid
         fresh.new_persons.append({"kind": "new_person", "payload": payload, "confidence": None})
+    return claimed
 
 
 def _disputed_faces(conn, validation, spaces, meta):
@@ -644,7 +645,7 @@ def _phases(conn, settings, spaces, policy, client, persist):
         if client is None and policy.native_review and e["outcome"] == "write"
     }
     blocked = _route_unknowns(conn, fresh, labels, meta, policy)
-    _continue_groups(conn, fresh, previous, policy, meta, projected, blocked)
+    claimed = _continue_groups(conn, fresh, previous, policy, meta, projected, blocked)
     _invalidate_merges(conn, spaces, previous)
     fresh_run = _persist(conn, settings, fresh, previous)
     # Calibration needs the original partition including the disputed examples.
@@ -682,6 +683,8 @@ def _phases(conn, settings, spaces, policy, client, persist):
                 "photo_count": len({meta[f]["photo_id"] for f in ids}),
                 "cohesion": float(cluster.cohesion) if cluster.cohesion is not None else None,
             })
+    if client is None and not persist:
+        group_preview.populate(conn, plans, data, meta, policy, claimed)
     floor = max(0.5, settings.detection.scrfd_score)
     for row in conn.execute("SELECT face_id, det_score FROM faces"):
         fid = row["face_id"]
@@ -743,6 +746,9 @@ def invoke(conn, settings, spaces, policy, client=None, *, persist=False):
     for space, plan in plans.items():
         path = Path(settings.storage.data_dir) / f"spbf-preview-{space}.json"
         review._write_json(path, plan)
+        if "recovered_review_groups" in plan:
+            group_preview.write_html(path.with_suffix(".html"), settings.storage.crops_dir,
+                                     space, plan["recovered_review_groups"])
         for mode, summary in plan["summary"]["modes"].items():
             LOG.info(
                 "Preview space=%s mode=%s blocked_by=%s outcomes=%s",
