@@ -5,7 +5,7 @@ import json
 import sqlite3
 import sys
 import tracemalloc
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from html import escape
 from itertools import combinations
@@ -27,6 +27,31 @@ def _partition(labels):
     for i, label in enumerate(crossref._relabel_contiguous(labels)):
         groups[int(label)].append(i)
     return list(groups.values())
+
+
+def _density(indices, sims, settings, diagnostics):
+    """Peel the reciprocal graph to its k-core before sparse HDBSCAN."""
+    graph = hdbscan_alt._build_distance(indices, sims)
+    minimum = max(2, settings.clustering.min_cluster_size)
+    degree = np.diff(graph.indptr).copy()
+    queue = deque(np.flatnonzero(degree < minimum))
+    while queue:
+        i = queue.popleft()
+        for j in graph.indices[graph.indptr[i] : graph.indptr[i + 1]]:
+            degree[j] -= 1
+            if degree[j] == minimum - 1:
+                queue.append(j)
+    keep = degree >= minimum
+    diagnostics["pruned_as_noise"] = int((~keep).sum())
+    labels = np.full(len(indices), -1, dtype=int)
+    if keep.any():
+        remap = np.full(len(indices), -1, dtype=int)
+        remap[keep] = np.arange(keep.sum())
+        rows = indices[keep]
+        mapped = np.where(rows < 0, -1, remap[rows])
+        labels[keep] = hdbscan_alt.cluster_hdbscan(mapped, sims[keep], settings)
+    diagnostics["noise_faces"] = int((labels < 0).sum())
+    return _partition(labels)
 
 
 def _mutual(indices):
@@ -179,14 +204,13 @@ def compare(
             groups, indices, photos, score, limit, support, pair_floor, margin
         )[0]
 
+    density = {}
     methods = {
         "chinese_whispers": lambda: whispers(indices),
         "mutual_knn": lambda: whispers(_mutual(indices)),
         "constrained": lambda: constrained(blind, False),
         "two_stage": lambda: constrained(blind, True),
-        "hdbscan": lambda: _partition(
-            hdbscan_alt.cluster_hdbscan(indices, sims, settings)
-        ),
+        "hdbscan": lambda: _density(indices, sims, settings, density),
     }
     metrics = {}
     baseline = set()
@@ -209,6 +233,8 @@ def compare(
             truth[i] is None for i in baseline - singles
         )
         result["new_singletons"] = len(singles - baseline)
+        if name == "hdbscan":
+            result.update(density)
         metrics[name] = result
 
     # Use known identities only in this separate, unscored preview.
@@ -295,7 +321,7 @@ def _render(out, root, space, groups, ids, photos, attached, baseline, score):
     out.write("</html>")
 
 
-if __name__ == "__main__":
+def run_read_only(experiment):
     settings = load_settings()
     if settings.database.backend != "sqlite":
         raise SystemExit("Clustering comparison requires a local SQLite database")
@@ -306,6 +332,12 @@ if __name__ == "__main__":
         conn.execute("BEGIN")
         for space in settings.nas.spaces:
             print(
-                json.dumps(compare(conn, settings, space, **options), allow_nan=False),
+                json.dumps(
+                    experiment(conn, settings, space, **options), allow_nan=False
+                ),
                 flush=True,
             )
+
+
+if __name__ == "__main__":
+    run_read_only(compare)
