@@ -4,6 +4,7 @@ from __future__ import annotations
 from itertools import product
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -195,6 +196,18 @@ def main(argv: list[str] | None = None) -> int:
     hybrid.add_argument("--pair-floor", type=float, default=.30, help="Minimum similarity to each representative")
     hybrid.add_argument("--margin", type=float, default=.06, help="Minimum lead over competing groups")
     hybrid.add_argument("--core-floor", type=float, default=.50, help="Minimum similarity between representatives")
+    recovery = commands.add_parser("calibrate-recovery", help="Compare size-qualified identities offline")
+    recovery.add_argument("--core-sizes", nargs="+", type=int)
+    recovery.add_argument("--min-core", type=int, default=3)
+    recovery.add_argument("--min-support", type=int, default=2)
+    recovery.add_argument("--min-pixels", type=int, default=24)
+    recovery.add_argument("--min-photos", type=int, default=8)
+    recovery.add_argument("--min-sharpness", type=float, default=50)
+    recovery.add_argument("--min-contrast", type=float, default=15)
+    recovery.add_argument("--core-floor", type=float, default=.55)
+    recovery.add_argument("--merge-floor", type=float, default=.50)
+    recovery.add_argument("--support", type=float, default=.45)
+    recovery.add_argument("--margin", type=float, default=.06)
     validity = commands.add_parser("calibrate-validity", help="Compare unknown groups with and without face screening")
     validity.add_argument("--edge", type=float, default=.50)
     validity.add_argument("--support", type=float, default=.36)
@@ -230,6 +243,17 @@ def main(argv: list[str] | None = None) -> int:
     exec_parser.add_argument("child", metavar="command", choices=EXEC_COMMANDS)
     exec_parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.command == "calibrate-recovery":
+        args.core_sizes = sorted(set(args.core_sizes or [60, 80, 100, 120]))
+        if not 2 <= args.min_support <= args.min_core or args.min_photos < 2:
+            parser.error("require at least two photos and 2 <= min-support <= min-core")
+        if not 1 <= args.min_pixels <= min(args.core_sizes):
+            parser.error("require positive min-pixels no larger than any core size")
+        if any(not 0 <= v <= 1 for v in (args.core_floor, args.merge_floor, args.support, args.margin)):
+            parser.error("recovery scores must be in [0, 1]")
+        if any(not math.isfinite(v) or v < 0 for v in (args.min_contrast, args.min_sharpness)):
+            parser.error("require finite nonnegative image quality thresholds")
+        options = {k: v for k, v in vars(args).items() if k != "command"}
     if args.command == "calibrate-validity":
         options = {k: v for k, v in vars(args).items() if k != "command"}
         if any(not 0 <= v <= 1 for v in (args.edge, args.min_score, args.min_secondary,
@@ -293,14 +317,15 @@ def main(argv: list[str] | None = None) -> int:
         for a in accounts:
             print(f"{a['id']}: {a['username']} ({', '.join(a['spaces'])})")
         return 0
-    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering", "compare-clustering", "compare-hybrid", "calibrate-validity"):
+    if args.command in ("check", "evaluate", "preview", "calibrate-outliers", "calibrate-routing", "calibrate-clustering", "compare-clustering", "compare-hybrid", "calibrate-validity", "calibrate-recovery"):
         for account in accounts:
             env = account_environment(account, accounts, data_root=data_root)
             if args.command == "check":
                 subprocess.run([sys.executable, "-m", "synopticon", "check"],
                                env=env, check=True)
-            elif args.command == "calibrate-validity":
-                subprocess.run([sys.executable, "-m", "spbf.face_validity",
+            elif args.command in ("calibrate-validity", "calibrate-recovery"):
+                module = "spbf.recovery" if args.command == "calibrate-recovery" else "spbf.face_validity"
+                subprocess.run([sys.executable, "-m", module,
                                 json.dumps(options)], env=env, check=True)
             elif args.command in ("compare-clustering", "compare-hybrid"):
                 module = "spbf.hybrid" if args.command == "compare-hybrid" else "spbf.compare_clustering"
