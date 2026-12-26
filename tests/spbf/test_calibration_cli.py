@@ -138,3 +138,11 @@ def test_validity_options(commands):
         with pytest.raises(SystemExit):
             headless.main(["calibrate-validity", *args])
     assert len(commands) == 1
+
+
+def test_recovery_sizes(commands):
+    headless.main(["calibrate-recovery", "--core-sizes", "100", "80", "100"])
+    assert json.loads(commands[0][0][0])["core_sizes"] == [80, 100]
+    for args in (["--min-support", "1"], ["--min-sharpness", "nan"], ["--core-sizes", "20"]):
+        with pytest.raises(SystemExit):
+            headless.main(["calibrate-recovery", *args])
